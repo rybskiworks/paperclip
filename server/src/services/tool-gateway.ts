@@ -8963,6 +8963,10 @@ export function createToolGatewayService(
       session,
       tool,
     );
+    const configuredTimeout = asRecord(connection.config)?.timeoutMs;
+    if (useProviderDefaultTimeout && typeof configuredTimeout === "number" && Number.isSafeInteger(configuredTimeout) && configuredTimeout > 0) {
+      ms = timeoutMs(configuredTimeout);
+    }
     const grant = await resolveConnectionGrant(session, connection);
     const template = await resolveLocalStdioRuntimeTemplate(connection);
     if (template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID) {
