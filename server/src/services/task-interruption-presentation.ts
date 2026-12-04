@@ -1,5 +1,6 @@
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
 import { STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../storage/storage-unavailable.js";
+import { settledConversationRepliesAfter } from "./agent-conversations.js";
 import { AGENT_DIRECTORY_WAIT_RETRY_REASON, INTERRUPTED_PREPARATION_RETRY_REASON } from "./execution-recovery-attempt.js";
 import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-setup-command-failure.js";
 import { and, desc, eq, inArray, isNull, not, notInArray, sql, type SQL } from "drizzle-orm";
@@ -117,6 +118,8 @@ type ProjectionState = {
   waitingContinuation?: { queuedAt: number; personRequested: boolean };
   recoveryHandedToPerson?: boolean;
   agentBlockerNeedsPerson?: boolean;
+  /** A durable answered-chat settlement newer than this historical failed attempt. */
+  settledConversationReply?: boolean;
 };
 
 // A task read reports the change that made a task fail, not every later read of
@@ -414,6 +417,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "failed", canRetry: false,
       retryWait: { reason: "cleanup_quarantined", message: NATIVE_CLEANUP_SETTLING_MESSAGE } };
   }
+  if (run.status === "failed" && input.settledConversationReply && !action && !wait && !retryWait
+      && !input.interruptWait && !input.freshContinuation && !input.waitingContinuation && !input.cleanupSettling
+      && !input.waitingOnBlockers && !input.waitingOnOpenSubtasks && input.automaticDispositionAt === undefined)
+    return base;
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
 }
 
@@ -836,6 +843,12 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   const cleanupSettling = await quarantineCleanupSettling(db, companyId,
     [...runMap].flatMap(([issueId, run]) => run.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED ? [{ issueId, run }] : []));
   const confirmableLaunches = new Set(launchWaits.filter(entry => launchRefusals.get(entry.run.id) === null).map(entry => entry.issueId));
+  const settledReplies = await settledConversationRepliesAfter(db, companyId, selected.flatMap(issue => {
+    const run = runMap.get(issue.id);
+    const createdAt = run?.createdAt?.getTime(), finishedAt = run?.finishedAt?.getTime();
+    return issue.status === "in_review" && run?.status === "failed" && Number.isFinite(createdAt) && Number.isFinite(finishedAt)
+      ? [{ issueId: issue.id, after: new Date(Math.max(createdAt!, finishedAt!)) }] : [];
+  }));
   const now = Date.now();
   for (const issue of selected) {
     const required = requirements.get(issue.id);
@@ -861,6 +874,7 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
       waitingOnBlockers: waitingOnBlockers.has(issue.id),
       waitingOnOpenSubtasks: waitingOnOpenSubtasks.has(issue.id),
       cleanupSettling: cleanupSettling.has(issue.id),
+      settledConversationReply: settledReplies.has(issue.id),
     }, now);
     result.set(issue.id, presentation);
     const run = facts.run;

@@ -620,3 +620,25 @@ describe("hand-off of a run that failed before any provider work", () => {
       .toMatchObject({ state: "failed", canRetry: true });
   });
 });
+
+
+describe("settled chat failure presentation", () => {
+  const answered = { ...issue, status: "in_review" };
+  const failed = { ...run, errorCode: "reconciliation_required", resultJson: null };
+  const input = { run: failed, agent, paused: false, approval: false, settledConversationReply: true };
+  it("clears only a witnessed generic historical failure", () => {
+    expect(projectTaskInterruption(answered, input)).toMatchObject({ state: "resolved", canRetry: false });
+    expect(projectTaskInterruption(answered, { ...input, settledConversationReply: false }))
+      .toMatchObject({ state: "failed", canRetry: true });
+  });
+  it("keeps current person and execution gates visible", () => {
+    for (const change of [
+      { approval: true }, { paused: true }, { ownerStopRequired: true },
+      { cleanupSettling: true }, { freshContinuation: { state: "continuing" as const } },
+      { run: { ...failed, status: "running" } },
+      { run: { ...failed, status: "scheduled_retry", scheduledRetryAt: new Date(Date.now() + 30_000) } },
+      { wait: { id: "new-input", requestedAt: new Date() } },
+      { retryWait: { id: "retry", requestedAt: new Date(), sourceRunId: failed.id, preparationStatus: "failed" } },
+    ]) expect(projectTaskInterruption(answered, { ...input, ...change })?.state).not.toBe("resolved");
+  });
+});

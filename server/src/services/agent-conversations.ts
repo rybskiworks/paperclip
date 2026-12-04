@@ -12,7 +12,9 @@ import {
 } from "./activity-log.js";
 import type { NativeStatusDecision } from "./native-runtime/status-arbiter.js";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import {
+  activityLog,
   agents,
   agentTaskSessions,
   agentWakeupRequests,
@@ -551,6 +553,51 @@ export async function settleRecoveredConversationReply(db: Db, companyId: string
         and ${issueComments.deletedAt} is null)`,
     )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   return reply ? settleConversationTurnForRun(db, companyId, reply.runId, { issueId, agentId: reply.agentId }) : false;
+}
+
+/** A saved settlement can resolve an older failed attempt without erasing its history. */
+export async function settledConversationRepliesAfter(
+  db: Db, companyId: string, attempts: Array<{ issueId: string; after: Date }>,
+): Promise<Set<string>> {
+  if (!attempts.length) return new Set();
+  const requested = sql`(values ${sql.join(attempts.map(attempt =>
+    sql`(${attempt.issueId}::uuid, ${attempt.after.toISOString()}::timestamptz)`), sql`, `)})
+    as interrupted_chats(issue_id, after_at)`;
+  const reply = alias(heartbeatRuns, "settled_conversation_reply_run");
+  const rows = await db.selectDistinct({ issueId: issues.id }).from(issues)
+    .innerJoin(requested, eq(issues.id, sql`interrupted_chats.issue_id`))
+    .innerJoin(activityLog, and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, sql`${issues.id}::text`), eq(activityLog.actorType, "system"),
+      eq(activityLog.actorId, "conversation"), eq(activityLog.action, "issue.updated")))
+    .innerJoin(reply, and(eq(reply.id, activityLog.runId), eq(reply.companyId, companyId)))
+    .where(and(eq(issues.companyId, companyId), eq(issues.status, "in_review"),
+      eq(issues.conversationState, "waiting"), eq(issues.conversationAgentId, issues.assigneeAgentId),
+      sql`${issues.conversationUserId} is not null`, isNull(issues.assigneeUserId),
+      isNull(issues.executionRunId), isNull(issues.checkoutRunId),
+      sql`${activityLog.createdAt} > interrupted_chats.after_at`,
+      sql`${activityLog.details}->>'status' = 'in_review' and ${activityLog.details}->>'conversationState' = 'waiting'
+        and ${activityLog.details}->'conversationSessionGeneration' = to_jsonb(${issues.conversationSessionGeneration})`,
+      eq(reply.status, "succeeded"), eq(reply.agentId, issues.conversationAgentId),
+      eq(reply.responsibleUserId, issues.conversationUserId),
+      sql`${reply.contextSnapshot}->>'issueId' = ${issues.id}::text
+        and coalesce(${reply.nativeIssueId}, ${reply.issueId}, ${issues.id}) = ${issues.id}
+        and ${reply.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issues.conversationSessionGeneration})`,
+      sql`exists (select 1 from ${issueComments} where ${issueComments.companyId} = ${companyId}
+        and ${issueComments.issueId} = ${issues.id} and ${issueComments.createdByRunId} = ${reply.id}
+        and ${issueComments.authorAgentId} = ${reply.agentId} and ${issueComments.origin} = 'comment'
+        and ${issueComments.deletedAt} is null)`,
+      sql`not exists (select 1 from ${issueComments} where ${issueComments.companyId} = ${companyId}
+        and ${issueComments.issueId} = ${issues.id} and ${issueComments.authorUserId} is not null
+        and ${issueComments.deletedAt} is null and ${issueComments.createdAt} >= ${activityLog.createdAt})`,
+      sql`not exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${companyId}
+        and ${boundRunIssueIdSql()} = ${issues.id}::text and ${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry'))`,
+      sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${companyId}
+        and coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId') = ${issues.id}::text
+        and ${agentWakeupRequests.status} in ('queued', 'claimed', 'deferred_issue_execution'))`,
+      sql`not exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${companyId}
+        and ${issueRecoveryActions.sourceIssueId} = ${issues.id} and ${issueRecoveryActions.status} in ('active', 'escalated'))`,
+    ));
+  return new Set(rows.map(row => row.issueId));
 }
 
 /** Fresh provider context uses only messages in this session, up to this turn. */
