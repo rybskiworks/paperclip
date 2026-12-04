@@ -106,6 +106,14 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
         placeholder: "For example: no codex or claude process for this task is running on the server host.",
         resuming: "Starting your Retry…", confirm: "Confirm it stopped" }} />;
   }
+  if (!optimistic && presentation?.responsibility === "user" && presentation.state === "waiting_for_user"
+      && presentation.userAction === null && !presentation.canRetry
+      && presentation.retryWait?.reason === "external_execution_reconciliation") return (
+    <div role="status" aria-label="Task status" data-testid="task-execution-reconciliation"
+      className={cn("rounded-lg bg-destructive/10 p-4 text-sm text-foreground", className)}>
+      {presentation.retryWait.message}
+    </div>
+  );
   // Other person-owned decisions have their own card on the task (approval,
   // project access, ...). A budget hold has none, so name it here and keep the
   // failure visible. The saved attempt starts by itself once the budget allows.

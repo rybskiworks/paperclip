@@ -19,6 +19,7 @@ import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { heartbeatService } from "./heartbeat.js";
 import { buildOperatorExecutionContinuation } from "./execution-continuation.js";
 import { deliverReconciledExecutions, markExecutionReconciliation } from "./execution-recovery-resolution.js";
+import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -128,6 +129,11 @@ suite("operator execution continuation", () => {
       responsibleUserId: f.userId, recoveryActionId: f.action.id, sourceRunId: f.source.id, verifiedRunIds: [f.source.id],
       decisions: [{ runId: f.source.id, operatorUserId: f.userId, actionOutcome: "not_performed" }] });
     expect(await read(f)).toEqual(f.ctx.operatorContinuation);
+    const [currentIssue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await taskInterruptionPresentation(db, currentIssue!)).toMatchObject({ state: "working", canRetry: false,
+      observedRunId: f.ctx.runId });
+    if (!chat) expect(await heartbeatService(db).checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId }))
+      .toMatchObject({ outcome: "ok", verdict: { clause: "live_run", runId: f.ctx.runId } });
     if (chat) expect(f.ctx.executionContinuation).toBeNull();
     const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id));
     expect(action?.evidence.executionReconciliation).toMatchObject({ operatorAuthorization: { kind: "board_execution_reconciliation", userId: f.userId } });

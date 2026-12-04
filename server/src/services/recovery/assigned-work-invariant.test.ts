@@ -42,6 +42,16 @@ function facts(overrides: Overrides = {}): AssignedWorkFacts {
 }
 
 describe("assigned-work invariant", () => {
+  it("waits for external reconciliation while preserving live and pending delivery precedence", () => {
+    const held = facts({ issue: { status: "blocked" }, latestRun: { ...facts().latestRun!, executionReconciliationRequired: true } });
+    expect(evaluateAssignedWork(held, now)).toEqual({ kind: "ok", clause: "waiting", reason: "board_confirmation" });
+    expect(evaluateAssignedWork({ ...held, pendingWakes: 1 }, now))
+      .toEqual({ kind: "ok", clause: "pending_intent", intent: "queued_wake" });
+    expect(evaluateAssignedWork({ ...held, activeRuns: [
+      { id: "current", status: "running", owner: "alive", scheduledRetryAt: null },
+    ] }, now)).toEqual({ kind: "ok", clause: "live_run", runId: "current" });
+  });
+
   it("is not applicable to closed, unassigned, person-assigned or hidden tasks", () => {
     for (const issue of [{ status: "done" }, { status: "in_review" }, { assigneeAgentId: null },
       { assigneeUserId: "user-1" }, { hidden: true }]) {

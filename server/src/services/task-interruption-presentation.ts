@@ -20,6 +20,7 @@ import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { isExecutionReconciliationHold } from "./continuation-cause.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -306,6 +307,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && now - waiting.queuedAt >= WAITING_CONTINUATION_MOVE_FORWARD_MS)
     return { ...base, state: "working", canRetry: true, retryAction: "move_forward" };
   if (["running", "queued"].includes(run.status)) return { ...base, state: "working" };
+  if (run.agentId === issue.assigneeAgentId && isExecutionReconciliationHold(run))
+    return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: false, userAction: null,
+      retryWait: { reason: "external_execution_reconciliation",
+        message: "The previous execution needs reconciliation. A board operator must verify that it stopped and record what it completed before this task can continue." } };
   // Paperclip is continuing the task by itself: no failed attempt and no Retry.
   if (input.freshContinuation?.state === "continuing") {
     const pendingSince = input.freshContinuation.pendingSince;
@@ -530,6 +535,8 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
         and ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
         then ${heartbeatRuns.retryOfRunId} else ${heartbeatRuns.id} end`,
       resultJson: sql<Record<string, unknown>>`${runStopPresentationJson(heartbeatRuns.resultJson)} || jsonb_build_object('configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
+        'executionRecovery', jsonb_build_object('kind', case when ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'reconciliation_required'
+          then 'reconciliation_required' else null end),
         'stopReason', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'stopReason'`, 80)},
         'timeoutSource', ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'timeoutSource'`, 80)},
         'timeoutFired', coalesce(${heartbeatRuns.resultJson}->'timeoutFired' = 'true'::jsonb, false),

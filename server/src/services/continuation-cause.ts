@@ -78,6 +78,11 @@ export function hasExecutionReconciliationRequirement(run: { resultJson?: unknow
   return object(object(run.resultJson).executionRecovery).kind === "reconciliation_required";
 }
 
+/** A terminal host attempt needs external reconciliation before another attempt. */
+export function isExecutionReconciliationHold(run: { status: string; resultJson?: unknown }): boolean {
+  return UNFINISHED_RUN_STATUSES.includes(run.status) && hasExecutionReconciliationRequirement(run);
+}
+
 export function continuationCauseIsSystemOwned(run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">): boolean {
   if (hasExecutionReconciliationRequirement(run)) return false;
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
