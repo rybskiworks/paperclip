@@ -10653,7 +10653,9 @@ export function issueRoutes(
             chatRetry
               ? { kind: "chat_failed_run_retry", actionId: chatRetry.actionId }
               : undefined,
-            controllerContainment ? { controllerContainmentOnly: true } : undefined,
+            controllerContainment ? { controllerContainmentOnly: true }
+              : sourceIssueStatus === "todo" && req.actor.type === "board"
+                ? { operator: { userId: actor.actorId } } : undefined,
           );
         }
         let issue = lockedIssue;

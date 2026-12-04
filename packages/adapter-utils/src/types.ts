@@ -6,7 +6,7 @@ import type { SshRemoteExecutionSpec } from "./ssh.js";
 import type { AdapterExecutionTarget } from "./execution-target.js";
 import type { RuntimeStatusSink } from "./runtime-progress.js";
 import type { AdapterExecutionPhaseSink } from "./execution-phase.js";
-import type { ExecutionContinuationEnvelope, NativeFinalizationResult } from "@paperclipai/shared";
+import type { ExecutionContinuationEnvelope, NativeFinalizationResult, OperatorExecutionContinuation } from "@paperclipai/shared";
 
 export interface AdapterAgent {
   id: string;
@@ -258,6 +258,8 @@ export interface AdapterExecutionContext {
   onProviderStopped?: () => Promise<void>;
   /** Server-owned, actor-attributed snapshot also rendered by legacy wake prompts. */
   executionContinuation?: ExecutionContinuationEnvelope | null;
+  /** Fresh server proof, also available on the authenticated own-run read. Never trust a context copy. */
+  operatorContinuation?: OperatorExecutionContinuation | null;
   runId: string;
   agent: AdapterAgent;
   runtime: AdapterRuntime;

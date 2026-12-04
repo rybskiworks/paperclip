@@ -1,3 +1,29 @@
+/** Fresh, host-only retry-lineage proof. It does not replace current task/action authority. */
+export interface OperatorExecutionContinuation {
+  version: 1;
+  kind: "operator_reconciled_not_performed";
+  companyId: string;
+  agentId: string;
+  issueId: string;
+  runId: string;
+  responsibleUserId: string;
+  identityContextId: string;
+  recoveryActionId: string;
+  sourceRunId: string;
+  /** Immediate predecessor first; every operational predecessor has been checked. */
+  verifiedRunIds: string[];
+  decisions: Array<{
+    runId: string;
+    recoveryActionId: string;
+    operatorUserId: string;
+    recordedAt: string;
+    providerStopped: true;
+    actionOutcome: "not_performed";
+    /** Commitment to the retained operator evidence; its contents remain on the recovery action. */
+    outcomeEvidenceSha256: string;
+  }>;
+}
+
 /** Server-authored context. Each message retains its author and trust boundary. */
 export interface ExecutionContinuationEnvelope {
   version: 1;
