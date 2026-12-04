@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issueComments, issueThreadInteractions, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues } from "@paperclipai/db";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { settleConversationTurnForRun } from "../services/agent-conversations.js";
+import { settleConversationTurnForRun, settleRecoveredConversationReply } from "../services/agent-conversations.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { renderNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("conversation settlement transfer", () => {
@@ -49,6 +51,41 @@ const support = await getEmbeddedPostgresTestSupport();
         from issue_comments where issue_id=${input.issueId}::uuid) as comments_digest`);
   }
 
+  async function useRecoveryHandoff(input: Awaited<ReturnType<typeof seed>>, generation = 3) {
+    await db.update(issues).set({ conversationSessionGeneration: generation }).where(eq(issues.id, input.issueId));
+    await db.update(heartbeatRuns).set({ contextSnapshot: {
+      issueId: input.issueId, conversationSessionGeneration: generation, wakeReason: "issue_recovery_action_restored",
+      paperclipFreshSessionHandoffMarkdown: renderNativeSessionHandoff({ issueId: input.issueId, generation,
+        omittedEntriesAtLeast: 1, entries: [{ kind: "original_request", id: input.wakeId,
+          body: "Tell me about your setup", author: "user", origin: "comment" }] }),
+    } }).where(eq(heartbeatRuns.id, input.runId));
+  }
+
+  it.each(["direct wake", "recovery handoff"])("recovers an answered idle chat from %s after a later failed wake without dispatching another run", async source => {
+    const input = await seed();
+    if (source === "recovery handoff") await useRecoveryHandoff(input, 0);
+    await db.update(issues).set({ status: "in_review", executionRunId: null }).where(eq(issues.id, input.issueId));
+    const failedId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: failedId, companyId: input.companyId, agentId: input.agentId,
+      status: "failed", errorCode: "stale_retry", createdAt: new Date(Date.now() + 1000),
+      contextSnapshot: { issueId: input.issueId, conversationSessionGeneration: 3 },
+      resultJson: { providerWorkStarted: false } });
+    const before = await sourceDigests(input);
+    const heartbeat = heartbeatService(db);
+    try {
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: input.companyId, issueId: input.issueId });
+      const [issue] = await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, input.issueId));
+      expect(issue).toEqual({ status: "in_review", state: "waiting" });
+      const runs = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, input.companyId));
+      expect(runs.map(run => run.id).sort()).toEqual([input.runId, failedId].sort());
+      expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.companyId, input.companyId))).toEqual([]);
+      const [failed] = await db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, failedId));
+      expect(failed).toEqual({ status: "failed", result: { providerWorkStarted: false } });
+      expect(await sourceDigests(input)).toEqual(before);
+    } finally { await heartbeat.drainActiveRunExecutions(); }
+  });
+
   it.each(["response", "interaction", "reset"] as const)("bounds %s settlement reads and retains all saved text and run payloads", async reply => {
     const input = await seed(reply), before = await sourceDigests(input);
     const events: Array<Record<string, unknown>> = [], now = Date.now();
@@ -64,6 +101,95 @@ const support = await getEmbeddedPostgresTestSupport();
     const [issue] = await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, input.issueId));
     expect(issue).toEqual({ status: "in_review", state: "waiting" });
     expect(await sourceDigests(input)).toEqual(before);
+  });
+
+  it.each(["generation", "assignee", "in-progress", "blocked", "waiting", "checkout", "execution",
+    "queued", "running", "scheduled_retry", "wake-queued", "wake-claimed", "wake-deferred_issue_execution",
+    "hold-active", "hold-escalated", "none", "interaction", "reset", "deleted-reply", "missing-boundary"] as const)(
+    "does not recover an older answer with %s", async fault => {
+      const input = await seed(fault === "none" || fault === "interaction" || fault === "reset" ? fault : "response");
+      await db.update(issues).set({ status: "in_review", executionRunId: null }).where(eq(issues.id, input.issueId));
+      if (fault === "generation") await db.update(issues).set({ conversationSessionGeneration: 4 }).where(eq(issues.id, input.issueId));
+      if (fault === "assignee") {
+        const otherId = randomUUID();
+        await db.insert(agents).values({ id: otherId, companyId: input.companyId, name: "Other agent" });
+        await db.update(issues).set({ assigneeAgentId: otherId, conversationAgentId: otherId }).where(eq(issues.id, input.issueId));
+      }
+      if (fault === "waiting") await db.update(issues).set({ conversationState: "waiting" }).where(eq(issues.id, input.issueId));
+      if (fault === "in-progress" || fault === "blocked") await db.update(issues)
+        .set({ status: fault === "in-progress" ? "in_progress" : fault }).where(eq(issues.id, input.issueId));
+      if (fault === "checkout" || fault === "execution") await db.update(issues)
+        .set(fault === "checkout" ? { checkoutRunId: input.runId } : { executionRunId: input.runId }).where(eq(issues.id, input.issueId));
+      if (fault === "queued" || fault === "running" || fault === "scheduled_retry") await db.insert(heartbeatRuns)
+        .values({ companyId: input.companyId, agentId: input.agentId, status: fault, nativeIssueId: input.issueId });
+      if (fault.startsWith("wake-")) await db.insert(agentWakeupRequests).values({ companyId: input.companyId,
+        agentId: input.agentId, source: "on_demand", status: fault.slice(5), payload: { taskId: input.issueId } });
+      if (fault.startsWith("hold-")) await db.insert(issueRecoveryActions).values({ companyId: input.companyId,
+        sourceIssueId: input.issueId, kind: "execution", status: fault.slice(5), cause: "unknown_execution",
+        fingerprint: randomUUID(), nextAction: "Reconcile execution" });
+      if (fault === "deleted-reply") await db.update(issueComments).set({ deletedAt: new Date() })
+        .where(eq(issueComments.createdByRunId, input.runId));
+      if (fault === "missing-boundary") await db.update(heartbeatRuns).set({ contextSnapshot: {
+        issueId: input.issueId, conversationSessionGeneration: 3, wakeCommentId: randomUUID(),
+      } }).where(eq(heartbeatRuns.id, input.runId));
+      const before = await db.select({ status: issues.status, state: issues.conversationState, version: issues.statusVersion })
+        .from(issues).where(eq(issues.id, input.issueId));
+      expect(await settleRecoveredConversationReply(db, input.companyId, input.issueId)).toBe(false);
+      expect(await db.select({ status: issues.status, state: issues.conversationState, version: issues.statusVersion })
+        .from(issues).where(eq(issues.id, input.issueId))).toEqual(before);
+    });
+
+  it.each(["direct wake", "recovery handoff"])("keeps a new user instruction actionable when recovering an older answer from %s", async source => {
+    const input = await seed();
+    if (source === "recovery handoff") await useRecoveryHandoff(input);
+    await db.update(issues).set({ status: "in_review", executionRunId: null }).where(eq(issues.id, input.issueId));
+    await db.insert(issueComments).values({ companyId: input.companyId, issueId: input.issueId,
+      authorUserId: "conversation-owner", body: "Continue with this new instruction" });
+    expect(await settleRecoveredConversationReply(db, input.companyId, input.issueId)).toBe(true);
+    const [issue] = await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, input.issueId));
+    expect(issue).toEqual({ status: "in_progress", state: "active" });
+  });
+
+  it.each(["generation", "missing-source", "typed-anchor"])("rejects a recovery handoff with %s mismatch", async fault => {
+    const input = await seed();
+    await useRecoveryHandoff(input);
+    await db.update(issues).set({ status: "in_review", executionRunId: null }).where(eq(issues.id, input.issueId));
+    if (fault === "generation") await db.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot},
+      '{paperclipFreshSessionHandoffMarkdown}', ${JSON.stringify(renderNativeSessionHandoff({ issueId: input.issueId, generation: 2,
+        omittedEntriesAtLeast: 0, entries: [{ kind: "message", id: input.wakeId, body: "Old request", author: "user", origin: "comment" }] }))}::jsonb)` })
+      .where(eq(heartbeatRuns.id, input.runId));
+    if (fault === "missing-source") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, input.wakeId));
+    if (fault === "typed-anchor") await db.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot},
+      '{wakeCommentId}', ${JSON.stringify(randomUUID())}::jsonb)` }).where(eq(heartbeatRuns.id, input.runId));
+    expect(await settleRecoveredConversationReply(db, input.companyId, input.issueId)).toBe(false);
+  });
+
+  it("rechecks a recovery hold committed while settlement waits for the issue lock", async () => {
+    const input = await seed();
+    await db.update(issues).set({ status: "in_review", executionRunId: null }).where(eq(issues.id, input.issueId));
+    const locked = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const holder = db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, input.issueId)).for("update");
+      locked.resolve();
+      await release.promise;
+      await tx.insert(issueRecoveryActions).values({ companyId: input.companyId, sourceIssueId: input.issueId,
+        kind: "execution", cause: "unknown_execution", fingerprint: randomUUID(), nextAction: "Reconcile execution" });
+    });
+    await locked.promise;
+    const settlement = settleRecoveredConversationReply(db, input.companyId, input.issueId);
+    try {
+      let blocked = false;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        const waiting = await db.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+          and wait_event_type = 'Lock' and query ilike '%for update%' limit 1`);
+        if (waiting.length > 0) { blocked = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+    } finally { release.resolve(); await holder; }
+    expect(await settlement).toBe(false);
+    const [issue] = await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, input.issueId));
+    expect(issue).toEqual({ status: "in_review", state: "active" });
   });
 
   it.each(["conversationReplyBoundaryCommentId", "wakeCommentId", "commentId"] as const)("keeps later user messages active through %s", async key => {

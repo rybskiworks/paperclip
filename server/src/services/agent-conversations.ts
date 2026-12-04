@@ -11,13 +11,14 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import type { NativeStatusDecision } from "./native-runtime/status-arbiter.js";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
   heartbeatRuns,
   issueComments,
+  issueRecoveryActions,
   issueTreeHolds,
   issueThreadInteractions,
   issues,
@@ -31,6 +32,8 @@ import { createHeartbeatTimerPolicy, parseHeartbeatPolicy } from "./heartbeat/ti
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { HttpError } from "../errors.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { NATIVE_HANDOFF_MAX_BYTES, nativeSessionHandoffUserCommentIds } from "./native-runtime/native-session-handoff.js";
 
 import { isConversation, isWaitingConversation, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
 export { isConversation, isWaitingConversation, isConversationExecutionWake, type ConversationIdentity } from "../lib/conversation-wake-policy.js";
@@ -330,6 +333,7 @@ export async function prepareConversationTurn(
 export async function settleConversationTurn(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot">,
+  recoveredReply?: { issueId: string; agentId: string },
 ) {
   if (run.status !== "succeeded") return false;
   const context = run.contextSnapshot ?? {};
@@ -342,7 +346,8 @@ export async function settleConversationTurn(
         id: issues.id, companyId: issues.companyId, status: issues.status,
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
         conversationState: issues.conversationState, conversationSessionGeneration: issues.conversationSessionGeneration,
-        executionRunId: issues.executionRunId,
+        executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -352,12 +357,38 @@ export async function settleConversationTurn(
       (issue.executionRunId && issue.executionRunId !== run.id)
     )
       return false;
+    if (recoveredReply) {
+      // Recovery may use an older answer only after every newer execution path
+      // has stopped. Check under the issue lock so a restored hold or new owner
+      // cannot be overwritten by the candidate selected before this transaction.
+      if (issue.id !== recoveredReply.issueId || issue.status !== "in_review"
+        || issue.conversationState !== "active" || issue.executionRunId || issue.checkoutRunId
+        || issue.assigneeAgentId !== recoveredReply.agentId || issue.assigneeUserId
+        || issue.conversationAgentId !== recoveredReply.agentId) return false;
+      const [liveRun] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, run.companyId), eq(boundRunIssueIdSql(), issueId),
+        inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+      )).limit(1);
+      if (liveRun) return false;
+      const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, run.companyId),
+        sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->>'taskId') = ${issueId}`,
+        inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+      )).limit(1);
+      if (wake) return false;
+      const [hold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      )).limit(1);
+      if (hold) return false;
+    }
     const [response] = await tx
       .select({ id: issueComments.id })
       .from(issueComments)
       .where(
         and(
           eq(issueComments.issueId, issueId),
+          eq(issueComments.companyId, run.companyId),
           eq(issueComments.createdByRunId, run.id),
           eq(issueComments.origin, "comment"),
           eq(issueComments.authorAgentId, issue.conversationAgentId!),
@@ -365,6 +396,7 @@ export async function settleConversationTurn(
         ),
       )
       .limit(1);
+    if (recoveredReply && !response) return false;
     // Native question/plan waits use the durable interaction as the reply;
     // their terminal prose is deliberately not materialized as a comment.
     const [interaction] = !response && context.conversationReset !== true
@@ -393,13 +425,25 @@ export async function settleConversationTurn(
         : typeof context.wakeCommentId === "string"
           ? context.wakeCommentId
           : context.commentId;
-    const [wake] =
+    let [wake] =
       typeof wakeId === "string"
         ? await tx
             .select({ id: issueComments.id })
             .from(issueComments)
-            .where(eq(issueComments.id, wakeId))
+            .where(and(eq(issueComments.id, wakeId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, run.companyId)))
         : [];
+    if (recoveredReply && wakeId == null) {
+      const visibleUserIds = nativeSessionHandoffUserCommentIds(
+        context.paperclipFreshSessionHandoffMarkdown, issueId, issue.conversationSessionGeneration,
+      );
+      if (visibleUserIds.length > 0) [wake] = await tx.select({ id: issueComments.id }).from(issueComments)
+        .where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
+          inArray(issueComments.id, visibleUserIds), isNull(issueComments.deletedAt),
+          sql`${issueComments.authorUserId} is not null`, isNull(issueComments.authorAgentId),
+          eq(issueComments.origin, "comment")))
+        .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
+    }
+    if (recoveredReply && !wake && context.wakeReason !== ONBOARDING_CHAT_GREETING_REASON) return false;
     // The welcome has no synthetic human anchor. Every real user message
     // arriving during that first reply is still owed a response.
     const [pending] = wake || context.wakeReason === ONBOARDING_CHAT_GREETING_REASON
@@ -469,6 +513,7 @@ export async function settleConversationTurnForRun(
   db: Db,
   companyId: string,
   runId: string,
+  recoveredReply?: { issueId: string; agentId: string },
 ) {
   const [run] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status,
@@ -479,10 +524,33 @@ export async function settleConversationTurnForRun(
         'conversationSessionGeneration', ${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration',
         'conversationReplyBoundaryCommentId', ${heartbeatRuns.contextSnapshot}->'conversationReplyBoundaryCommentId',
         'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId',
-        'commentId', ${heartbeatRuns.contextSnapshot}->'commentId'
+        'commentId', ${heartbeatRuns.contextSnapshot}->'commentId',
+        'wakeReason', ${heartbeatRuns.contextSnapshot}->'wakeReason',
+        'paperclipFreshSessionHandoffMarkdown', ${recoveredReply ? sql`case
+          when octet_length(${heartbeatRuns.contextSnapshot}->>'paperclipFreshSessionHandoffMarkdown') <= ${NATIVE_HANDOFF_MAX_BYTES}
+          then ${heartbeatRuns.contextSnapshot}->'paperclipFreshSessionHandoffMarkdown' else null end` : sql`null`}
       ) else null end`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
-  return run ? settleConversationTurn(db, run) : false;
+  return run ? settleConversationTurn(db, run, recoveredReply) : false;
+}
+
+/** A later failed wake must not leave an already answered, restored chat active. */
+export async function settleRecoveredConversationReply(db: Db, companyId: string, issueId: string) {
+  const [reply] = await db.select({ runId: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
+    .from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
+    .where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(boundRunIssueIdSql(), issueId),
+      eq(heartbeatRuns.status, "succeeded"),
+      eq(heartbeatRuns.agentId, issues.assigneeAgentId), eq(heartbeatRuns.agentId, issues.conversationAgentId),
+      eq(issues.status, "in_review"), eq(issues.conversationState, "active"),
+      sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issues.conversationSessionGeneration})`,
+      sql`exists (select 1 from ${issueComments} where ${issueComments.companyId} = ${companyId}
+        and ${issueComments.issueId} = ${issueId} and ${issueComments.createdByRunId} = ${heartbeatRuns.id}
+        and ${issueComments.authorAgentId} = ${heartbeatRuns.agentId} and ${issueComments.origin} = 'comment'
+        and ${issueComments.deletedAt} is null)`,
+    )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return reply ? settleConversationTurnForRun(db, companyId, reply.runId, { issueId, agentId: reply.agentId }) : false;
 }
 
 /** Fresh provider context uses only messages in this session, up to this turn. */

@@ -2,12 +2,27 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { buildNativeSessionHandoff, createNativeSessionHandoffLoader, NATIVE_HANDOFF_MAX_BYTES, renderNativeSessionHandoff } from "./native-session-handoff.js";
+import { buildNativeSessionHandoff, createNativeSessionHandoffLoader, NATIVE_HANDOFF_MAX_BYTES, renderNativeSessionHandoff, nativeSessionHandoffUserCommentIds } from "./native-session-handoff.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeModelEnvelope } from "@paperclipai/paperclip-runner";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 describe("bounded fresh-session handoff", () => {
+  it("recovers only scoped user source IDs from the rendered packet", () => {
+    const issueId = randomUUID(), commentId = randomUUID();
+    const packet = renderNativeSessionHandoff({ issueId, generation: 0, omittedEntriesAtLeast: 1,
+      entries: [{ kind: "original_request", id: commentId, body: "Question", author: "user", origin: "comment" },
+        { kind: "message", id: randomUUID(), body: "Answer", author: "agent", origin: "comment" }] });
+    expect(nativeSessionHandoffUserCommentIds(packet, issueId, 0)).toEqual([commentId]);
+    for (const invalid of [null, "Question", packet + "\nnot JSON", " ".repeat(NATIVE_HANDOFF_MAX_BYTES) + packet,
+      packet.replace('"schema":"paperclip.native-session-handoff.v1"', '"schema":"unknown"'),
+      packet.replace(commentId, "invalid-id")]) {
+      expect(nativeSessionHandoffUserCommentIds(invalid, issueId, 0)).toEqual([]);
+    }
+    expect(nativeSessionHandoffUserCommentIds(packet, randomUUID(), 0)).toEqual([]);
+    expect(nativeSessionHandoffUserCommentIds(packet, issueId, 1)).toEqual([]);
+  });
+
   it("marks omissions and stays within its byte budget for huge Unicode histories", () => {
     const rendered = renderNativeSessionHandoff({ issueId: "task", generation: 1, omittedEntriesAtLeast: 1,
       entries: Array.from({ length: 100 }, (_, i) => ({ kind: "message", id: String(i), body: "🦖".repeat(10_000) })),
