@@ -96,11 +96,11 @@ describe("Copilot Product protection integration", () => {
     const watcher = watchDeniedTarget(root, "denied"), targetPath = join(root, "denied");
     try {
       writeFileSync(targetPath, "x"); unlinkSync(targetPath);
-      utimesSync(root, 0, 0);
       const receipt = watcher.finish();
       expect(receipt).toMatchObject({ complete: false, targetMutationCount: 0 });
       expect(receipt.reasons).toContain("coverage-gap-parent-version-changed");
       expect(receipt.finalParent).not.toEqual(receipt.initialParent);
+      expect(receipt.finalParent?.mtimeNs).not.toBe(receipt.initialParent.mtimeNs);
       expect(watcher.finish()).toBe(receipt);
     } finally { watcher.finish(); await rm(root, { recursive: true, force: true }); }
   });
