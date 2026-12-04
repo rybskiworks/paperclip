@@ -1,4 +1,5 @@
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
+import { PAPERCLIP_TASK_TOOLS_TEMPLATE_ID, PAPERCLIP_TASK_TOOLS_TEMPLATE } from "./paperclip-task-tools.js";
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
 import { awsRoleSetup } from "./connectors/aws/setup.js";
 import { workloadIdentityIssuer, workloadIdentityIssuerOrigin, workloadIdentityService } from "./workload-identity.js";
@@ -250,6 +251,7 @@ const APPROVED_STDIO_TEMPLATES: Record<
     tools: McpToolDescriptor[];
   }
 > = {
+  [PAPERCLIP_TASK_TOOLS_TEMPLATE_ID]: PAPERCLIP_TASK_TOOLS_TEMPLATE,
   "paperclip.echo-calculator-time": {
     name: "Paperclip Echo / Calculator / Time fixture",
     tools: [

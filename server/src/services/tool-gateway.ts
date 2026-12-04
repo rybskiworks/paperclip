@@ -60,6 +60,8 @@ import { githubChatReviewService } from "./chat-github-reviews.js";
 import { runIdentityContexts } from "@paperclipai/db";
 import { executeSpekoVoiceTool, spekoToolsForSession } from "./voice/speko-agent-tools.js";
 import { captureRunIdentity } from "./run-identity.js";
+import { PAPERCLIP_TASK_TOOLS_TEMPLATE_ID, PAPERCLIP_TASK_TOOLS_TEMPLATE, assertPaperclipTaskToolCall,
+  assertPaperclipTaskToolAuthority, paperclipTaskToolEnvironment } from "./paperclip-task-tools.js";
 import { emitConnectionInvoked } from "./connector-telemetry.js";
 import { resolveManagedGitHubIdentitySelection } from "./git-credentials.js";
 import { extractRemoteMcpPending } from "./remote-mcp-pending.js";
@@ -672,6 +674,7 @@ const BUILTIN_LOCAL_STDIO_RUNTIME_TEMPLATES: Record<
   string,
   Omit<LocalStdioRuntimeTemplate, "templateId">
 > = {
+  [PAPERCLIP_TASK_TOOLS_TEMPLATE_ID]: PAPERCLIP_TASK_TOOLS_TEMPLATE,
   "paperclip.cognee-cloud": COGNEE_STDIO_TEMPLATE,
   "paperclip.google-sheets": {
     command: "paperclip-google-sheets-mcp-server",
@@ -5747,6 +5750,9 @@ export function createToolGatewayService(
         env[key] = value;
       }
     }
+    if (template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID) {
+      return { ...env, ...await paperclipTaskToolEnvironment(db, session) };
+    }
     for (const key of template.envKeys) {
       const grantRef = grant.credentialSecretRefs.find(
         (ref) => ref.configPath === `env.${key}`,
@@ -5883,7 +5889,8 @@ export function createToolGatewayService(
         stdout = stdout.slice(newline + 1);
         if (line) {
           try {
-            const message = JSON.parse(line) as Record<string, unknown>;
+            const message = JSON.parse(input.template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID
+              ? redactSensitiveText(line) : line) as Record<string, unknown>;
             const id = typeof message.id === "number" ? message.id : null;
             const progressUpdate = mcpProgressNotificationOf(message, input.progressReporter?.token);
             if (progressUpdate) input.progressReporter!.report(progressUpdate);
@@ -5924,6 +5931,9 @@ export function createToolGatewayService(
       }
     });
     child.stderr.on("data", (chunk: string) => {
+      // A truncated credential cannot be reliably recognized by the redactor.
+      // This first-party child reports safe protocol errors and exit codes.
+      if (input.template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID) return;
       stderr = `${stderr}${chunk}`.slice(-4_000);
     });
     const exitPromise = new Promise<void>((resolve, reject) => {
@@ -6361,15 +6371,19 @@ export function createToolGatewayService(
       );
     }
     const template = await resolveLocalStdioRuntimeTemplate(input.connection);
+    if (template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID
+      && input.method !== "resources/list" && input.method !== "prompts/list") {
+      throw new ToolGatewayHttpError(403, "Paperclip task actions must use the authorized tool-call path", "task_tool_protocol_not_allowed");
+    }
     const grant = await resolveConnectionGrant(input.session, input.connection);
-    const env = await localStdioEnvironment(
+    const env = template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID ? null : await localStdioEnvironment(
       input.session,
       input.connection,
       template,
       grant,
     );
     if (template.templateId === "paperclip.cognee-cloud") {
-      return callLocalStdioMcp({ connection: input.connection, template, env,
+      return callLocalStdioMcp({ connection: input.connection, template, env: env!,
         protocolMethod: input.method, protocolParams: input.params ?? {}, timeoutMs: DEFAULT_TOOL_TIMEOUT_MS });
     }
     return runtimeSupervisor.useConnectionSlot(
@@ -6387,15 +6401,18 @@ export function createToolGatewayService(
           protocolMethod: input.method,
         },
       },
-      async () =>
-        callLocalStdioMcp({
+      async () => {
+        const result = await callLocalStdioMcp({
           connection: input.connection,
           template,
-          env,
+          env: env ?? await localStdioEnvironment(input.session, input.connection, template, grant),
           protocolMethod: input.method,
           protocolParams: input.params ?? {},
           timeoutMs: DEFAULT_TOOL_TIMEOUT_MS,
-        }),
+        });
+        if (template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID) await assertPaperclipTaskToolAuthority(db, input.session);
+        return result;
+      },
     );
   }
 
@@ -8948,16 +8965,25 @@ export function createToolGatewayService(
     );
     const grant = await resolveConnectionGrant(session, connection);
     const template = await resolveLocalStdioRuntimeTemplate(connection);
-    const env = await localStdioEnvironment(
+    if (template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID) {
+      assertPaperclipTaskToolCall(session, entry.toolName, parameters);
+    }
+    const env = template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID ? null : await localStdioEnvironment(
       session,
       connection,
       template,
       grant,
     );
     const progressReporter = template.templateId === "paperclip.cognee-cloud" ? null : toolCallProgressReporterFor(session, tool, invocationId);
-    const invoke = () => callLocalStdioMcp({ connection, entry, template, env, parameters, progressReporter,
-      timeoutMs: useProviderDefaultTimeout && template.templateId === "paperclip.cognee-cloud" ? 60_000 : ms })
-      .finally(() => progressReporter?.finish());
+    const invoke = async () => {
+      try {
+        const result = await callLocalStdioMcp({ connection, entry, template,
+          env: env ?? await localStdioEnvironment(session, connection, template, grant), parameters, progressReporter,
+          timeoutMs: useProviderDefaultTimeout && template.templateId === "paperclip.cognee-cloud" ? 60_000 : ms });
+        if (template.templateId === PAPERCLIP_TASK_TOOLS_TEMPLATE_ID) await assertPaperclipTaskToolAuthority(db, session);
+        return result;
+      } finally { progressReporter?.finish(); }
+    };
     // Cognee is a bundled HTTP client. Provider failures are tool failures, not
     // crashed local processes, and must never consume slots or restart budgets.
     const result = template.templateId === "paperclip.cognee-cloud"

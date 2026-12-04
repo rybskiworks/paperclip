@@ -476,6 +476,14 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         Object.assign(identityRun, await resolveRequestRunIdentity(db,
           { companyId: claims.company_id, agentId: claims.sub, runId: claims.run_id }, identityRun));
       }
+      // Host tool calls pin the identity that authorized the operation. A
+      // steered run must not silently execute an older call as its new user.
+      if (claims.identity_context_id && (identityRun?.status !== "running"
+        || agentRunWritesRevoked(identityRun)
+        || identityRun.activeIdentityContextId !== claims.identity_context_id)) {
+        _res.status(403).json({ error: "The run's identity changed; request a new tool call", code: "agent_jwt_identity_changed" });
+        return;
+      }
       if (claims.authorizing_user_id) {
         // This signed projection exists only for internal native tools. Recheck
         // the admitted run and current immutable binding on every API call.

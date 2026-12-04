@@ -1,6 +1,9 @@
 import * as injectionPreventionModule from "../services/prompt-injection-prevention.js";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createPaperclipMcpServer } from "@paperclipai/mcp-server";
 import express from "express";
 import request from "supertest";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
@@ -47,7 +50,9 @@ import {
   toolGatewaySessions,
   toolInvocations,
   toolPolicies,
+  toolStdioCommandTemplates,
   toolRateLimitCounters,
+  toolRuntimeSlots,
 } from "@paperclipai/db";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import type { VercelConnectClient } from "../services/vercel-connect.js";
@@ -76,6 +81,9 @@ import { registerToolReviewRecoveryWork } from "../services/tool-review-recovery
 import { registerToolReviewExpiryWork } from "../services/tool-review-expiry-work.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
+import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
+import { PAPERCLIP_TASK_TOOLS_TEMPLATE, PAPERCLIP_TASK_TOOLS_TEMPLATE_ID,
+  paperclipTaskToolEnvironment } from "../services/paperclip-task-tools.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TOOL_REVIEW_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -270,6 +278,174 @@ describeEmbeddedPostgres("tool gateway service", () => {
   afterAll(async () => {
     await db?.$client.end({ timeout: 1 });
     await tempDb?.cleanup();
+  });
+
+  describe("official Paperclip task tools", () => {
+    it("uses the official advertised schemas for exactly the supported issue actions", async () => {
+      const { server } = createPaperclipMcpServer({ apiUrl: "http://127.0.0.1/api", apiKey: "catalog-only",
+        companyId: null, agentId: null, runId: null });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "task-catalog-test", version: "1" });
+      try {
+        await server.connect(serverTransport); await client.connect(clientTransport);
+        const advertised = (await client.listTools()).tools;
+        expect(PAPERCLIP_TASK_TOOLS_TEMPLATE.tools.map(tool => tool.name).sort()).toEqual([
+          "paperclipAddComment", "paperclipAskUserQuestions", "paperclipGetIssue", "paperclipListComments",
+          "paperclipRequestConfirmation", "paperclipUpdateIssue",
+        ]);
+        for (const tool of PAPERCLIP_TASK_TOOLS_TEMPLATE.tools) {
+          expect(tool.inputSchema).toEqual(advertised.find(actual => actual.name === tool.name)?.inputSchema);
+        }
+      } finally { await client.close(); await server.close(); }
+    });
+
+    async function fixture() {
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "task-tools-test-signing-secret");
+      const f = await createRunFixture(db);
+      await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "user",
+        principalId: "task-owner", status: "active", membershipRole: "owner" });
+      await db.update(issues).set({ responsibleUserId: "task-owner", checkoutRunId: f.run.id, executionRunId: f.run.id })
+        .where(eq(issues.id, f.issue.id));
+      const identity = await initializeRunIdentity(db, { companyId: f.company.id, runId: f.run.id,
+        issueId: f.issue.id, responsibleUserId: "task-owner", cause: "instruction" });
+      const remote = await createRemoteMcpToolFixture(db, f.company.id);
+      await db.update(toolApplications).set({ type: "mcp_stdio" }).where(eq(toolApplications.id, remote.application.id));
+      await db.update(toolConnections).set({ transport: "local_stdio", config: { templateId: PAPERCLIP_TASK_TOOLS_TEMPLATE_ID } })
+        .where(eq(toolConnections.id, remote.connection.id));
+      await db.insert(toolConnectionInstalls).values({ companyId: f.company.id, connectionId: remote.connection.id,
+        targetType: "agent", targetId: f.agent.id });
+      const definition = PAPERCLIP_TASK_TOOLS_TEMPLATE.tools.find(tool => tool.name === "paperclipUpdateIssue")!;
+      await db.update(toolCatalogEntries).set({ name: definition.name, toolName: definition.name,
+        inputSchema: definition.inputSchema, isReadOnly: false, riskLevel: "write" }).where(eq(toolCatalogEntries.id, remote.catalogEntry.id));
+      await db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow task actions",
+        policyType: "allow", selectors: { connectionId: remote.connection.id } });
+      const gateway = createTestToolGatewayService(db);
+      const session = await gateway.createSession(runSessionInput(f.company, f.agent, f.run));
+      const tool = (await gateway.listToolsForSession(session.token)).find(tool => tool.connectionId === remote.connection.id)!;
+      return { ...f, ...remote, gateway, session, tool, authority: { ...session, companyId: f.company.id,
+        agentId: f.agent.id, runId: f.run.id, issueId: f.issue.id, projectId: null,
+        responsibleUserId: "task-owner", identityContextId: identity.id } };
+    }
+
+    it("calls the pinned official package with run identity and redacts reflected error credentials before persistence", async () => {
+      const f = await fixture();
+      let receivedToken = "";
+      const requests: { method?: string; url?: string; runId?: string; body: unknown }[] = [];
+      const api = createServer(async (req, res) => {
+        receivedToken = String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+        const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        requests.push({ method: req.method, url: req.url, runId: String(req.headers["x-paperclip-run-id"]),
+          body: JSON.parse(Buffer.concat(chunks).toString()) });
+        if (requests.length === 1) {
+          res.writeHead(409, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "Mutation refused", reflected: receivedToken }));
+        } else {
+          await db.update(issues).set({ status: "done", checkoutRunId: null, executionRunId: null }).where(eq(issues.id, f.issue.id));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: f.issue.id, status: "done" }));
+        }
+      });
+      api.listen(0, "127.0.0.1"); await once(api, "listening");
+      const address = api.address();
+      if (!address || typeof address === "string") throw new Error("Test API did not bind");
+      vi.stubEnv("PAPERCLIP_API_URL", `http://127.0.0.1:${address.port}`);
+      try {
+        const result = await f.gateway.executeTool({ sessionToken: f.session.token, tool: f.tool.name,
+          parameters: { issueId: f.issue.id, status: "done", comment: "Finished the requested task" } });
+        expect(verifyLocalAgentJwt(receivedToken)).toMatchObject({ sub: f.agent.id, company_id: f.company.id,
+          run_id: f.run.id, responsible_user_id: "task-owner", identity_context_id: f.authority.identityContextId });
+        expect(requests).toEqual([{ method: "PATCH", url: `/api/issues/${f.issue.id}`, runId: f.run.id,
+          body: { status: "done", comment: "Finished the requested task" } }]);
+        const output = JSON.stringify(result);
+        expect(output).toContain("Mutation refused");
+        expect(output).toContain("409");
+        expect(output).toContain("REDACTED");
+        expect(output).not.toContain(receivedToken);
+        const persisted = JSON.stringify({
+          calls: await db.select().from(toolCallEvents), invocations: await db.select().from(toolInvocations),
+          audits: await db.select().from(toolAccessAuditEvents),
+        });
+        expect(persisted).not.toContain(receivedToken);
+        const completed = await f.gateway.executeTool({ sessionToken: f.session.token, tool: f.tool.name,
+          parameters: { issueId: f.issue.id, status: "done" } });
+        expect(JSON.stringify(completed)).toContain("done");
+        expect(requests).toHaveLength(2);
+      } finally { await new Promise<void>((resolve, reject) => api.close(error => error ? reject(error) : resolve())); }
+    });
+
+    it("withholds a completed child response if the operation identity changed during execution", async () => {
+      const f = await fixture();
+      const api = createServer(async (_req, res) => {
+        const [message] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+          authorUserId: "next-user", body: "Different user's instruction" }).returning();
+        const pending = await reserveSteeredIdentity(db, { companyId: f.company.id, runId: f.run.id,
+          issueId: f.issue.id, messageId: message.id });
+        await reconcileSteeredIdentity(db, pending!);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ privateResult: "must-not-reach-stale-session" }));
+      });
+      api.listen(0, "127.0.0.1"); await once(api, "listening");
+      const address = api.address();
+      if (!address || typeof address === "string") throw new Error("Test API did not bind");
+      vi.stubEnv("PAPERCLIP_API_URL", `http://127.0.0.1:${address.port}`);
+      try {
+        await expect(f.gateway.executeTool({ sessionToken: f.session.token, tool: f.tool.name,
+          parameters: { issueId: f.issue.id, status: "done" } })).rejects.toThrow("no longer current");
+        expect(JSON.stringify(await db.select().from(toolInvocations))).not.toContain("must-not-reach-stale-session");
+        expect((await db.select().from(toolRuntimeSlots)).some(slot => slot.status === "running")).toBe(false);
+      } finally { await new Promise<void>((resolve, reject) => api.close(error => error ? reject(error) : resolve())); }
+    });
+
+    it("rejects catalog-injected escape hatches and foreign issue arguments before starting a child", async () => {
+      const f = await fixture();
+      vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:1");
+      await expect(f.gateway.executeTool({ sessionToken: f.session.token, tool: f.tool.name,
+        parameters: { issueId: randomUUID(), status: "done" } })).rejects.toThrow("exact issue ID");
+      for (const name of ["paperclipApiRequest", "paperclipCheckoutIssue"]) {
+        await db.update(toolCatalogEntries).set({ name, toolName: name }).where(eq(toolCatalogEntries.id, f.catalogEntry.id));
+        const tool = (await f.gateway.listToolsForSession(f.session.token)).find(tool => tool.connectionId === f.connection.id)!;
+        await expect(f.gateway.executeTool({ sessionToken: f.session.token, tool: tool.name,
+          parameters: { issueId: f.issue.id } })).rejects.toThrow("not available through the task connection");
+      }
+    });
+
+    it("does not inject credentials into an administrator template running the same package", async () => {
+      const f = await fixture();
+      vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:1");
+      const templateKey = "admin.paperclip-copy";
+      await db.insert(toolStdioCommandTemplates).values({ companyId: f.company.id, templateKey,
+        name: "Ordinary administrator template", command: PAPERCLIP_TASK_TOOLS_TEMPLATE.command,
+        args: PAPERCLIP_TASK_TOOLS_TEMPLATE.args, envKeys: [], tools: [], status: "active" });
+      await db.update(toolConnections).set({ config: { templateId: templateKey } }).where(eq(toolConnections.id, f.connection.id));
+      await expect(f.gateway.executeTool({ sessionToken: f.session.token, tool: f.tool.name,
+        parameters: { issueId: f.issue.id, status: "done" } })).rejects.toMatchObject({ reasonCode: "local_stdio_process_exited" });
+      const calls = await db.select().from(toolCallEvents);
+      expect(JSON.stringify(calls)).not.toContain("eyJ");
+    });
+
+    it("denies foreign, stale and changed identities before minting task credentials", async () => {
+      const f = await fixture();
+      vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:1");
+      for (const changed of [
+        { companyId: randomUUID() }, { agentId: randomUUID() }, { runId: randomUUID() },
+        { issueId: randomUUID() }, { identityContextId: randomUUID() }, { responsibleUserId: "another-user" },
+      ]) await expect(paperclipTaskToolEnvironment(db, { ...f.authority, ...changed })).rejects.toThrow();
+      await db.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "requested" } } })
+        .where(eq(heartbeatRuns.id, f.run.id));
+      await expect(paperclipTaskToolEnvironment(db, f.authority)).rejects.toThrow("no longer current");
+      await db.update(heartbeatRuns).set({ resultJson: {}, status: "succeeded" }).where(eq(heartbeatRuns.id, f.run.id));
+      await expect(paperclipTaskToolEnvironment(db, f.authority)).rejects.toThrow("active run");
+    });
+
+    it("denies revoked membership and reassigned issues while the run is still active", async () => {
+      const f = await fixture();
+      vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:1");
+      await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.issue.id));
+      await expect(paperclipTaskToolEnvironment(db, f.authority)).rejects.toThrow("no longer owns");
+      await db.update(issues).set({ assigneeAgentId: f.agent.id }).where(eq(issues.id, f.issue.id));
+      await db.delete(companyMemberships).where(eq(companyMemberships.companyId, f.company.id));
+      await expect(paperclipTaskToolEnvironment(db, f.authority)).rejects.toThrow("no longer authorized");
+    });
   });
 
   describe("pending review expiry worker", () => {
