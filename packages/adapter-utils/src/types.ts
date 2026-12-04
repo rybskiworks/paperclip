@@ -100,12 +100,17 @@ export type AdapterExecutionErrorFamily =
   | "refresh_token_invalidated";
 
 export interface AdapterExecutionResult {
-  /** Positive evidence for retrying bootstrap; absent evidence never authorizes replay. */
+  /** Execution evidence for retry or reconciliation; absent evidence never authorizes replay. */
   executionRecovery?: { kind: "bootstrap"; providerWorkStarted: false } | {
     kind: "interrupted";
     providerStopped: true;
     sessionPreserved: true;
     actionOutcomes: "settled";
+  } | {
+    /** External execution or its effects remain unknown; do not start an automatic successor. */
+    kind: "reconciliation_required";
+    /** Retained source of the uncertainty, when an earlier run owns it. Not authorization to resume. */
+    sourceRunId?: string;
   };
   exitCode: number | null;
   signal: string | null;

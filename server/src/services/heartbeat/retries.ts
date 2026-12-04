@@ -511,6 +511,11 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     },
   ) {
     const preparation = parseObject(run.resultJson?.executionRecovery);
+    if (preparation.kind === "reconciliation_required") return {
+      outcome: "not_scheduled" as const,
+      reason: "The external execution must be reconciled before another automatic attempt.",
+      issueId: run.issueId ?? readNonEmptyString(run.contextSnapshot?.issueId),
+    };
     if (typeof preparation.preparationSettledAt === "string" && await isInterruptedNativePreparation(db, run)) {
       const children = await db.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),

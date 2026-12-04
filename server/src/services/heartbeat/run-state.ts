@@ -266,6 +266,11 @@ const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
           and length(${heartbeatRuns.resultJson} ->> 'acpPendingToolCount') < 16
           then ${heartbeatRuns.resultJson} -> 'acpPendingToolCount' end,
         'errorFamily', left(${heartbeatRuns.resultJson} ->> 'errorFamily', 32),
+        'executionRecovery', case when ${heartbeatRuns.resultJson} #>> '{executionRecovery,kind}' = 'reconciliation_required'
+          then jsonb_strip_nulls(jsonb_build_object(
+            'kind', 'reconciliation_required',
+            'sourceRunId', left(${heartbeatRuns.resultJson} #>> '{executionRecovery,sourceRunId}', 128)
+          )) end,
         'finalResponseRecorded', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'finalResponseRecorded') = 'boolean'
           then ${heartbeatRuns.resultJson} -> 'finalResponseRecorded' end,
         'executionBeforeRestore', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'executionBeforeRestore') = 'object'
@@ -324,6 +329,7 @@ const heartbeatRunExecutionEvidenceColumn = sql<Record<string, unknown> | null>`
     'workspaceRestoreRecovery', ${heartbeatRuns.resultJson} -> 'workspaceRestoreRecovery',
     'executionRecovery', jsonb_build_object(
       'kind', ${heartbeatRuns.resultJson} #> '{executionRecovery,kind}',
+      'sourceRunId', left(${heartbeatRuns.resultJson} #>> '{executionRecovery,sourceRunId}', 128),
       'providerWorkStarted', ${heartbeatRuns.resultJson} #> '{executionRecovery,providerWorkStarted}'),
     'executionCancellation', ${heartbeatRuns.resultJson} -> 'executionCancellation',
     'nativeCancellation', ${heartbeatRuns.resultJson} -> 'nativeCancellation',
