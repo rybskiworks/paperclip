@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { connectionGrants, createDb, toolMcpGatewayTokens, toolPolicies, startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "@paperclipai/db";
+import { connectionGrants, createDb, toolCatalogEntries, toolMcpGatewayTokens, toolPolicies, startEmbeddedPostgresTestDatabase, getEmbeddedPostgresTestSupport } from "@paperclipai/db";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { mcpGatewayProtocolRoutes } from "../routes/tool-gateway.js";
 import { createListingFixture } from "./helpers/tool-gateway-listing-fixture.js";
@@ -18,6 +18,36 @@ suite("MCP discovery over HTTP", () => {
     db = createDb(temp.connectionString);
   });
   afterAll(async () => { await temp?.cleanup(); });
+
+  it("preserves catalog tool annotations without inferring read-only hints", async () => {
+    const fixture = await createListingFixture(db, 6);
+    const readAnnotations = { readOnlyHint: true, idempotentHint: true, openWorldHint: false };
+    const writeAnnotations = { readOnlyHint: false, destructiveHint: false };
+    await db.update(toolCatalogEntries).set({ annotations: readAnnotations })
+      .where(eq(toolCatalogEntries.id, fixture.entries[4]!.id));
+    await db.update(toolCatalogEntries).set({ annotations: writeAnnotations })
+      .where(eq(toolCatalogEntries.id, fixture.entries[3]!.id));
+    const gateway = createToolGatewayService(db);
+    const descriptors = await gateway.listToolsForNamedGateway({
+      gatewayId: fixture.namedGateway.id, bearerToken: fixture.token.token,
+    });
+    const app = express().use(express.json()).use(mcpGatewayProtocolRoutes(gateway));
+    const response = await request(app).post(`/mcp/gateways/${fixture.namedGateway.gatewayPublicId}`)
+      .set("Authorization", `Bearer ${fixture.token.token}`)
+      .send({ jsonrpc: "2.0", id: 1, method: "tools/list" }).expect(200);
+    const tools = response.body.result.tools as Array<{ name: string; annotations?: Record<string, unknown> }>;
+    const listed = (index: number) => {
+      const descriptor = descriptors.find((tool) => tool.catalogEntryId === fixture.entries[index]!.id);
+      expect(descriptor).toBeDefined();
+      const tool = tools.find((tool) => tool.name === descriptor!.name);
+      expect(tool).toBeDefined();
+      return tool!;
+    };
+    expect(listed(4).annotations).toEqual(readAnnotations);
+    expect(listed(3).annotations).toEqual(writeAnnotations);
+    expect(listed(5).annotations ?? {}).toEqual({});
+    expect(tools.find((tool) => tool.name === "paperclip_list_resources")).not.toHaveProperty("annotations");
+  });
 
   it("finishes an admitted provider call when token cleanup runs during dispatch", async () => {
     const fixture = await createListingFixture(db, 6);
