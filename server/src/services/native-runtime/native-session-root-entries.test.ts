@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
-  NATIVE_CONTINUITY_ARCHIVE_ENTRY, NATIVE_CONTINUITY_STATE_ENTRIES, NATIVE_SESSION_ROOT_HELD_ENTRIES,
+  NATIVE_CONTINUITY_ARCHIVE_ENTRY, NATIVE_CONTINUITY_ARCHIVE_EXCLUDED_ENTRIES,
+  NATIVE_CONTINUITY_STATE_ENTRIES, NATIVE_SESSION_ROOT_HELD_ENTRIES,
   NATIVE_SESSION_ROOT_LAUNCH_ENTRIES, describeUnexpectedNativeSessionRootEntries, isKnownNativeSessionRootEntry,
 } from "./native-session-root-entries.js";
 
@@ -83,6 +84,27 @@ describe("native session root entry contract", () => {
       ...NATIVE_SESSION_ROOT_HELD_ENTRIES, NATIVE_CONTINUITY_ARCHIVE_ENTRY];
     expect(new Set(all).size).toBe(all.length);
     for (const held of NATIVE_SESSION_ROOT_HELD_ENTRIES) expect(isKnownNativeSessionRootEntry(held)).toBe(false);
+  });
+
+  it("excludes authority-epochs from continuity-break archiving, and only from that move", () => {
+    // A continuity break must not carry the authority epoch away: the refusal path
+    // reads it from the live root to prove a Runner really launched. Retirement of a
+    // finished owner still moves the whole set, which its own test requires.
+    expect(NATIVE_CONTINUITY_ARCHIVE_EXCLUDED_ENTRIES).toEqual(["authority-epochs"]);
+    expect(NATIVE_CONTINUITY_STATE_ENTRIES).toContain("authority-epochs");
+    expect(NATIVE_SESSION_ROOT_HELD_ENTRIES).not.toContain("authority-epochs");
+  });
+
+  it("guards the rollback against an epoch that belongs to a replaced session", () => {
+    // Leaving authority-epochs live means interruptedRotationSource can see an epoch
+    // from a session that openReplacementSession deliberately replaced. Rolling that
+    // back would resurrect superseded control-plane state. This pins the guard: the
+    // rollback must not act on an epoch whose run is not the one being resumed.
+    const executor = source("./native-session-executor.ts");
+    const fn = executor.slice(executor.indexOf("function interruptedRotationSource"),
+      executor.indexOf("async function rollBackUndeliveredAttachRotation"));
+    expect(fn).toContain("latestSuspendedArchivedEpoch");
+    expect(fn).toMatch(/prior\.runId !== execution\.binding\.runId/);
   });
 
   it("names unexpected entries in a bounded, redacted form", () => {
