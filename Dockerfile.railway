@@ -1,0 +1,4 @@
+# Railway cannot select a multi-stage build target. The maintained Dockerfile
+# ends with the cloud stage, while a self-hosted deployment must use production.
+ARG PAPERCLIP_VERSION=2026.1202.0
+FROM ghcr.io/paperclipai/paperclip:${PAPERCLIP_VERSION}
