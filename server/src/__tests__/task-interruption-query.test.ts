@@ -59,26 +59,52 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     // A read must leave both the real answer and the later failed attempt intact.
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, failedRunId)))[0]?.status).toBe("failed");
     expect((await db.select().from(issueComments).where(eq(issueComments.id, response!.id)))[0]?.body).toBe("Saved answer");
-    for (const [table, change, restore] of [
-      ["comment", { deletedAt: new Date() }, { deletedAt: null }],
-      ["comment", { createdByRunId: failedRunId }, { createdByRunId: replyRunId }],
-      ["settlement", { actorId: "someone-else" }, { actorId: "conversation" }],
-      ["settlement", { createdAt: new Date(now - 25_000) }, { createdAt: new Date(now - 5_000) }],
-      ["settlement", { details: { status: "in_review", conversationState: "waiting", conversationSessionGeneration: 1 } },
-        { details: { status: "in_review", conversationState: "waiting", conversationSessionGeneration: 0 } }],
-      ["replyRun", { status: "failed" }, { status: "succeeded" }],
-      ["replyRun", { responsibleUserId: "another-user" }, { responsibleUserId: "local-board" }],
-      ["replyRun", { contextSnapshot: { issueId: chat!.id, conversationSessionGeneration: 1 } },
-        { contextSnapshot: { issueId: chat!.id, conversationSessionGeneration: 0 } }],
-      ["chat", { conversationState: "active" }, { conversationState: "waiting" }],
-      ["chat", { executionRunId: failedRunId }, { executionRunId: null }],
-      ["chat", { checkoutRunId: failedRunId }, { checkoutRunId: null }],
-    ] as const) {
-      const target = table === "comment" ? issueComments : table === "settlement" ? activityLog : table === "replyRun" ? heartbeatRuns : issues;
-      const id = table === "comment" ? response!.id : table === "settlement" ? settlement!.id : table === "replyRun" ? replyRunId : chat!.id;
-      await db.update(target).set(change).where(eq(target.id, id));
-      expect((await read())?.state, `${table}: ${JSON.stringify(change)}`).not.toBe("resolved");
-      await db.update(target).set(restore).where(eq(target.id, id));
+    // Each case carries its own table so `update().set()` is checked against that
+    // table alone; a shared union target would intersect every column set.
+    const commentId = response!.id, settlementId = settlement!.id, chatId = chat!.id;
+    const tamperCases: Array<{
+      label: string;
+      apply: () => Promise<unknown>;
+      restore: () => Promise<unknown>;
+    }> = [
+      { label: "comment.deletedAt",
+        apply: () => db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, commentId)),
+        restore: () => db.update(issueComments).set({ deletedAt: null }).where(eq(issueComments.id, commentId)) },
+      { label: "comment.createdByRunId",
+        apply: () => db.update(issueComments).set({ createdByRunId: failedRunId }).where(eq(issueComments.id, commentId)),
+        restore: () => db.update(issueComments).set({ createdByRunId: replyRunId }).where(eq(issueComments.id, commentId)) },
+      { label: "settlement.actorId",
+        apply: () => db.update(activityLog).set({ actorId: "someone-else" }).where(eq(activityLog.id, settlementId)),
+        restore: () => db.update(activityLog).set({ actorId: "conversation" }).where(eq(activityLog.id, settlementId)) },
+      { label: "settlement.createdAt",
+        apply: () => db.update(activityLog).set({ createdAt: new Date(now - 25_000) }).where(eq(activityLog.id, settlementId)),
+        restore: () => db.update(activityLog).set({ createdAt: new Date(now - 5_000) }).where(eq(activityLog.id, settlementId)) },
+      { label: "settlement.details.generation",
+        apply: () => db.update(activityLog).set({ details: { status: "in_review", conversationState: "waiting", conversationSessionGeneration: 1 } }).where(eq(activityLog.id, settlementId)),
+        restore: () => db.update(activityLog).set({ details: { status: "in_review", conversationState: "waiting", conversationSessionGeneration: 0 } }).where(eq(activityLog.id, settlementId)) },
+      { label: "replyRun.status",
+        apply: () => db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, replyRunId)),
+        restore: () => db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, replyRunId)) },
+      { label: "replyRun.responsibleUserId",
+        apply: () => db.update(heartbeatRuns).set({ responsibleUserId: "another-user" }).where(eq(heartbeatRuns.id, replyRunId)),
+        restore: () => db.update(heartbeatRuns).set({ responsibleUserId: "local-board" }).where(eq(heartbeatRuns.id, replyRunId)) },
+      { label: "replyRun.contextSnapshot.generation",
+        apply: () => db.update(heartbeatRuns).set({ contextSnapshot: { issueId: chatId, conversationSessionGeneration: 1 } }).where(eq(heartbeatRuns.id, replyRunId)),
+        restore: () => db.update(heartbeatRuns).set({ contextSnapshot: { issueId: chatId, conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, replyRunId)) },
+      { label: "chat.conversationState",
+        apply: () => db.update(issues).set({ conversationState: "active" }).where(eq(issues.id, chatId)),
+        restore: () => db.update(issues).set({ conversationState: "waiting" }).where(eq(issues.id, chatId)) },
+      { label: "chat.executionRunId",
+        apply: () => db.update(issues).set({ executionRunId: failedRunId }).where(eq(issues.id, chatId)),
+        restore: () => db.update(issues).set({ executionRunId: null }).where(eq(issues.id, chatId)) },
+      { label: "chat.checkoutRunId",
+        apply: () => db.update(issues).set({ checkoutRunId: failedRunId }).where(eq(issues.id, chatId)),
+        restore: () => db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, chatId)) },
+    ];
+    for (const { label, apply, restore } of tamperCases) {
+      await apply();
+      expect((await read())?.state, label).not.toBe("resolved");
+      await restore();
     }
     const [newInput] = await db.insert(issueComments).values({ companyId, issueId: chat!.id, authorUserId: "local-board",
       origin: "comment", body: "A new request", createdAt: new Date(now) }).returning();
