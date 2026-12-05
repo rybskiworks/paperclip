@@ -6,7 +6,7 @@ import type { SshRemoteExecutionSpec } from "./ssh.js";
 import type { AdapterExecutionTarget } from "./execution-target.js";
 import type { RuntimeStatusSink } from "./runtime-progress.js";
 import type { AdapterExecutionPhaseSink } from "./execution-phase.js";
-import type { ExecutionContinuationEnvelope, NativeFinalizationResult } from "@paperclipai/shared";
+import type { ExecutionContinuationEnvelope, NativeFinalizationResult, OperatorExecutionContinuation } from "@paperclipai/shared";
 
 export interface AdapterAgent {
   id: string;
@@ -100,12 +100,17 @@ export type AdapterExecutionErrorFamily =
   | "refresh_token_invalidated";
 
 export interface AdapterExecutionResult {
-  /** Positive evidence for retrying bootstrap; absent evidence never authorizes replay. */
+  /** Execution evidence for retry or reconciliation; absent evidence never authorizes replay. */
   executionRecovery?: { kind: "bootstrap"; providerWorkStarted: false } | {
     kind: "interrupted";
     providerStopped: true;
     sessionPreserved: true;
     actionOutcomes: "settled";
+  } | {
+    /** External execution or its effects remain unknown; do not start an automatic successor. */
+    kind: "reconciliation_required";
+    /** Retained source of the uncertainty, when an earlier run owns it. Not authorization to resume. */
+    sourceRunId?: string;
   };
   exitCode: number | null;
   signal: string | null;
@@ -253,6 +258,8 @@ export interface AdapterExecutionContext {
   onProviderStopped?: () => Promise<void>;
   /** Server-owned, actor-attributed snapshot also rendered by legacy wake prompts. */
   executionContinuation?: ExecutionContinuationEnvelope | null;
+  /** Fresh server proof, also available on the authenticated own-run read. Never trust a context copy. */
+  operatorContinuation?: OperatorExecutionContinuation | null;
   runId: string;
   agent: AdapterAgent;
   runtime: AdapterRuntime;

@@ -3,13 +3,31 @@ import { documents, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocum
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
-import { fastResponseHistoryBody } from "@paperclipai/shared";
+import { fastResponseHistoryBody, isUuidLike } from "@paperclipai/shared";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
 const ENTRY_MAX_CHARS = 4_000;
 const LIMIT = 10;
 
 export type HandoffEntry = { kind: string; id: string; body: string; truncated?: boolean; [key: string]: unknown };
+
+/** Read source IDs from the bounded host packet, never from quoted prose. */
+export function nativeSessionHandoffUserCommentIds(value: unknown, issueId: string, generation: number): string[] {
+  if (typeof value !== "string" || Buffer.byteLength(value, "utf8") > NATIVE_HANDOFF_MAX_BYTES) return [];
+  try {
+    const packet = JSON.parse(value.slice(value.lastIndexOf("\n") + 1));
+    if (!packet || packet.schema !== "paperclip.native-session-handoff.v1" || packet.issueId !== issueId
+      || packet.generation !== generation || !Array.isArray(packet.entries)) return [];
+    const ids: string[] = [];
+    for (const entry of packet.entries) {
+      if (!entry || entry.author !== "user" || entry.origin !== "comment"
+        || (entry.kind !== "original_request" && entry.kind !== "message")) continue;
+      if (typeof entry.id !== "string" || !isUuidLike(entry.id)) return [];
+      ids.push(entry.id);
+    }
+    return [...new Set(ids)];
+  } catch { return []; }
+}
 
 export function createNativeSessionHandoffLoader(input: Parameters<typeof buildNativeSessionHandoff>[0]): () => Promise<string | null> {
   let packet: Promise<string | null> | undefined;

@@ -73,6 +73,22 @@ describe("agent local JWT", () => {
     expect(verifyLocalAgentJwt(createLocalAgentJwt("agent-1", "company-1", "codex_local", "run-1")!)?.authorizing_user_id).toBeUndefined();
   });
 
+  it("round-trips an optional operation identity pin and rejects malformed signed pins", () => {
+    const pin = "11111111-1111-4111-8111-111111111111";
+    const token = createLocalAgentJwt("agent-1", "company-1", "process", "run-1", "user-1", undefined, undefined, pin)!;
+    expect(verifyLocalAgentJwt(token)?.identity_context_id).toBe(pin);
+    const plain = createLocalAgentJwt("agent-1", "company-1", "process", "run-1")!;
+    expect(verifyLocalAgentJwt(plain)?.identity_context_id).toBeUndefined();
+    expect(createLocalAgentJwt("agent-1", "company-1", "process", "run-1", "user-1", undefined, undefined, "")).toBeNull();
+    const [header, encoded] = token.split(".");
+    for (const value of [null, "", "not-an-identity", 42, {}]) {
+      const payload = { ...JSON.parse(Buffer.from(encoded, "base64url").toString()), identity_context_id: value };
+      const input = `${header}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}`;
+      const signature = createHmac("sha256", "test-secret").update(input).digest("base64url");
+      expect(verifyLocalAgentJwt(`${input}.${signature}`)).toBeNull();
+    }
+  });
+
   it("round-trips a skill_test run scope", () => {
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
     const issueId = "11111111-1111-4111-8111-111111111111";

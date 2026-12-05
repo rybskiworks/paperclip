@@ -1,5 +1,6 @@
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
+import { buildOperatorExecutionContinuation } from "../execution-continuation.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
 import { readNativePostResultFailureDiagnostic } from "../native-runtime/native-post-result-failure.js";
 import { acceptedNativeAdapterResult } from "../native-runtime/native-accepted-result-settlement.js";
@@ -890,6 +891,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (managedMcpConfig) {
         adapterContext.paperclipManagedMcp = managedMcpConfig;
       }
+      // Caller context is never authority, including on conversation runs.
+      delete adapterContext.operatorContinuation;
+      const operatorContinuation = await buildOperatorExecutionContinuation(db, {
+        companyId: agent.companyId, agentId: agent.id, runId: run.id,
+      });
       const guardedDispatch =
         await dispatchWithTiming(
           (markDispatchStarted) => {
@@ -904,6 +910,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               config: runtimeConfig,
               context: adapterContext,
               executionContinuation: executionContinuation ?? null,
+              operatorContinuation,
               runtimeCommandSpec:
                 adapter.getRuntimeCommandSpec?.(runtimeConfig) ?? null,
               executionTarget,

@@ -28,6 +28,7 @@ import { legacyControllerOwnerStamp } from "../legacy-controller-lease.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type LocalOwnerStamp } from "../owner-proof.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { taskInterruptionPresentations } from "../task-interruption-presentation.js";
+import { isExecutionReconciliationHold } from "../continuation-cause.js";
 import { CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { onboardingFirstTaskAwaitingUserSql } from "./onboarding-first-task-wait.js";
 import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js";
@@ -223,7 +224,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
-            jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType') as "resultJson"
+            jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType',
+              'executionRecovery', jsonb_build_object('kind', case when r.result_json#>>'{executionRecovery,kind}' = 'reconciliation_required'
+                then 'reconciliation_required' else null end)) as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
           order by r.created_at desc limit 1
@@ -445,6 +448,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           operatorStopped: latest.agentId === issue.assigneeAgentId && (
             [CHAT_CONTROL_RECOVERY_STOP_CODE, CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE, "operator_interrupted"].includes(latest.errorCode ?? "")
             || (latest.status === "cancelled" && ["user", "board"].includes(String(json(latest.resultJson).cancelledByActorType)))),
+          executionReconciliationRequired: latest.agentId === issue.assigneeAgentId && isExecutionReconciliationHold(latest),
         } : null,
         pendingWakes: (wakeCounts.get(issue.id) ?? 0) + (chatWakeIds.has(issue.id) ? 1 : 0),
         nativeRecoveryPending: nativeIds.has(issue.id),

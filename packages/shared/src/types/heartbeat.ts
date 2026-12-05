@@ -7,6 +7,7 @@ import type {
   WakeupTriggerDetail,
   WakeupRequestStatus,
 } from "../constants.js";
+import type { OperatorExecutionContinuation } from "./execution-continuation.js";
 
 export interface ProviderTraceDebugRequest {
   providerTrace: "raw";
@@ -218,6 +219,8 @@ export interface HeartbeatRun {
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: string | null;
   retryExhaustedReason?: string | null;
+  /** Fresh on authenticated single-run reads; absent on list/history projections. */
+  operatorContinuation?: OperatorExecutionContinuation | null;
   livenessState: RunLivenessState | null;
   livenessReason: string | null;
   continuationAttempt: number;

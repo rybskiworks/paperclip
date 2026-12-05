@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { normalizeAgentApiKeyScope, type AgentApiKeyScope } from "@paperclipai/shared";
+import { isUuidLike, normalizeAgentApiKeyScope, type AgentApiKeyScope } from "@paperclipai/shared";
 import { resolvePaperclipInstanceId } from "./home-paths.js";
 
 interface JwtHeader {
@@ -14,6 +14,7 @@ export interface LocalAgentJwtClaims {
   run_id: string;
   responsible_user_id?: string | null;
   authorizing_user_id?: string;
+  identity_context_id?: string;
   key_scope?: AgentApiKeyScope | null;
   iat: number;
   exp: number;
@@ -128,7 +129,9 @@ export function createLocalAgentJwt(
   responsibleUserId?: string | null,
   keyScope: AgentApiKeyScope = { kind: "standard" },
   authorizingUserId?: string,
+  identityContextId?: string,
 ) {
+  if (identityContextId !== undefined && !isUuidLike(identityContextId)) return null;
   const config = jwtConfig();
   if (!config) return null;
 
@@ -140,6 +143,7 @@ export function createLocalAgentJwt(
     run_id: runId,
     responsible_user_id: responsibleUserId?.trim() || null,
     ...(authorizingUserId?.trim() ? { authorizing_user_id: authorizingUserId.trim() } : {}),
+    ...(identityContextId !== undefined ? { identity_context_id: identityContextId } : {}),
     ...(keyScope.kind === "standard" ? {} : { key_scope: keyScope }),
     iat: now,
     exp: now + config.ttlSeconds,
@@ -219,6 +223,10 @@ export function verifyLocalAgentJwt(token: string, options: { strictRunAuthority
   const authorizingUserClaim = Object.hasOwn(claims, "authorizing_user_id")
     ? typeof claims.authorizing_user_id === "string" && claims.authorizing_user_id.trim() ? claims.authorizing_user_id.trim() : null : undefined;
   if (authorizingUserClaim === null) return null;
+  const identityContextClaim = Object.hasOwn(claims, "identity_context_id")
+    ? typeof claims.identity_context_id === "string" && isUuidLike(claims.identity_context_id)
+      ? claims.identity_context_id : null : undefined;
+  if (identityContextClaim === null) return null;
   const keyScopeClaim = Object.hasOwn(claims, "key_scope")
     ? normalizeAgentApiKeyScope(claims.key_scope)
     : undefined;
@@ -260,6 +268,7 @@ export function verifyLocalAgentJwt(token: string, options: { strictRunAuthority
     run_id: runId,
     ...(responsibleUserClaim !== undefined ? { responsible_user_id: responsibleUserClaim } : {}),
     ...(authorizingUserClaim ? { authorizing_user_id: authorizingUserClaim } : {}),
+    ...(identityContextClaim !== undefined ? { identity_context_id: identityContextClaim } : {}),
     ...(keyScopeClaim !== undefined ? { key_scope: keyScopeClaim } : {}),
     iat,
     exp,

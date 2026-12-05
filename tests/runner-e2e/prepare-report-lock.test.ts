@@ -9,8 +9,7 @@ import { prepareReportLock, refreshReportLock } from './prepare-report-lock.mjs'
 
 const pendingDependabotLock = process.env.PAPERCLIP_CI_PR_AUTHOR === 'dependabot[bot]';
 
-it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
-  'installs only the reviewed dependency correction: %s', async variant => {
+it.skipIf(pendingDependabotLock)('validates the committed reporting lock and UI dependency closure', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'eval-report-lock-test-'));
     const here = import.meta.dirname, relative = path.join(root, 'tests/runner-e2e');
     try {
@@ -22,37 +21,46 @@ it.skipIf(pendingDependabotLock).each(['valid', 'unknown-lock', 'changed-patch',
       expect([policy.inputSha256, policy.outputSha256]).toContain(committedHash);
       const lock = path.join(root, 'pnpm-lock.yaml');
       await writeFile(lock, committed);
-      if (variant === 'valid') {
-        expect(await prepareReportLock(root)).toBe(committedHash === policy.outputSha256 ? 'already-reviewed' : 'reviewed-correction');
-        expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
-        await writeFile(lock, committed);
+      expect(await prepareReportLock(root)).toBe(committedHash === policy.outputSha256 ? 'already-reviewed' : 'reviewed-correction');
+      expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
+      expect(await prepareReportLock(root)).toBe('already-reviewed');
+      const reviewed = parse(await readFile(lock, 'utf8'));
+      const ui = JSON.parse(await readFile(path.resolve(here, '../../ui/package.json'), 'utf8'));
+      for (const [name, specifier] of Object.entries(ui.dependencies)) {
+        const entry = reviewed.importers.ui.dependencies[name];
+        expect(entry.specifier).toBe(specifier);
+        if (entry.version.startsWith('link:')) continue;
+        expect(reviewed.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);
+        expect(reviewed.snapshots, name).toHaveProperty(`${name}@${entry.version}`);
       }
-      if (committedHash === policy.outputSha256) {
-        execFileSync('git', ['apply', '--reverse', path.join(relative, 'report-lock.patch')], { cwd: root });
-      }
+    } finally { await rm(root, { recursive: true, force: true }); }
+  },
+);
+
+it.each(['valid', 'unknown-lock', 'changed-patch', 'wrong-output'])(
+  'installs only the reviewed dependency correction: %s', async variant => {
+    await trustedLockFixture(`correction-${variant}`, async (root, relative, hash, original, resolved) => {
+      const lock = path.join(root, 'pnpm-lock.yaml');
+      await writeFile(lock, resolved);
+      expect(await refreshReportLock(root, { trustedLockSha256: hash(original) })).toBe('refreshed');
+      const policy = JSON.parse(await readFile(path.join(relative, 'report-lock.json'), 'utf8'));
+      expect(policy.inputSha256).not.toBe(policy.outputSha256);
+      expect(await readFile(path.join(relative, 'report-lock.patch'), 'utf8')).not.toBe('');
+      await writeFile(lock, original);
       const input = await readFile(lock);
-      expect(createHash('sha256').update(input).digest('hex')).toBe(policy.inputSha256);
+      expect(hash(input.toString('utf8'))).toBe(policy.inputSha256);
       await writeFile(lock, variant === 'unknown-lock' ? 'unknown\n' : input);
       if (variant === 'changed-patch') await writeFile(path.join(relative, 'report-lock.patch'), 'changed');
       if (variant === 'wrong-output') { policy.outputSha256 = '0'.repeat(64); await writeFile(path.join(relative, 'report-lock.json'), JSON.stringify(policy)); }
       if (variant === 'valid') {
         expect(await prepareReportLock(root)).toBe('reviewed-correction');
-        expect(createHash('sha256').update(await readFile(lock)).digest('hex')).toBe(policy.outputSha256);
+        expect(hash(await readFile(lock, 'utf8'))).toBe(policy.outputSha256);
         expect(await prepareReportLock(root)).toBe('already-reviewed');
-        const reviewed = parse(await readFile(lock, 'utf8'));
-        const ui = JSON.parse(await readFile(path.resolve(here, '../../ui/package.json'), 'utf8'));
-        for (const [name, specifier] of Object.entries(ui.dependencies)) {
-          const entry = reviewed.importers.ui.dependencies[name];
-          expect(entry.specifier).toBe(specifier);
-          if (entry.version.startsWith('link:')) continue;
-          expect(reviewed.packages, name).toHaveProperty(`${name}@${entry.version.split('(')[0]}`);
-          expect(reviewed.snapshots, name).toHaveProperty(`${name}@${entry.version}`);
-        }
       } else {
         await expect(prepareReportLock(root)).rejects.toThrow();
         expect(await readFile(lock)).toEqual(variant === 'unknown-lock' ? Buffer.from('unknown\n') : input);
       }
-    } finally { await rm(root, { recursive: true, force: true }); }
+    });
   },
 );
 

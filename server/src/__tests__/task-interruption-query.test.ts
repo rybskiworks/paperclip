@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, chatActions, chatEndpoints, companies, createDb, applyPendingMigrations, environmentLeases, heartbeatRuns, issueRecoveryActions,
-  issueRelations, issues,
+  activityLog, issueComments, issueRelations, issues,
   toolApplications, toolConnections,
   nativeRunFinalizations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
@@ -31,6 +31,110 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
   // The shared fixture's failures are historical; reporting tests need a current failure.
   const markFailuresFresh = (companyId: string) => db.update(heartbeatRuns).set({ finishedAt: new Date() })
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "failed")));
+
+  it("resolves a historical failed retry after a durable answered-chat settlement", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), replyRunId = randomUUID(), failedRunId = randomUUID();
+    const now = Date.now();
+    await db.insert(companies).values({ id: companyId, name: "Recovered chat", issuePrefix: `C${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Chat agent", adapterType: "process" });
+    const [chat] = await db.insert(issues).values({ companyId, title: "Answered chat", status: "in_review",
+      assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: "local-board",
+      conversationState: "waiting", conversationSessionGeneration: 0 }).returning();
+    await db.insert(heartbeatRuns).values([
+      { id: replyRunId, companyId, agentId, status: "succeeded", responsibleUserId: "local-board",
+        contextSnapshot: { issueId: chat!.id, conversationSessionGeneration: 0 },
+        createdAt: new Date(now - 40_000), finishedAt: new Date(now - 30_000) },
+      { id: failedRunId, companyId, agentId, status: "failed", errorCode: "reconciliation_required",
+        contextSnapshot: { issueId: chat!.id, conversationSessionGeneration: 0 },
+        createdAt: new Date(now - 20_000), finishedAt: new Date(now - 10_000) },
+    ]);
+    const [response] = await db.insert(issueComments).values({ companyId, issueId: chat!.id, authorAgentId: agentId,
+      createdByRunId: replyRunId, origin: "comment", body: "Saved answer", createdAt: new Date(now - 30_000) }).returning();
+    const [settlement] = await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "conversation",
+      action: "issue.updated", entityType: "issue", entityId: chat!.id, runId: replyRunId,
+      details: { status: "in_review", conversationState: "waiting", conversationSessionGeneration: 0 },
+      createdAt: new Date(now - 5_000) }).returning();
+    const read = () => taskInterruptionPresentation(db, chat!);
+    expect(await read()).toMatchObject({ state: "resolved", canRetry: false, observedRunId: failedRunId });
+    // A read must leave both the real answer and the later failed attempt intact.
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, failedRunId)))[0]?.status).toBe("failed");
+    expect((await db.select().from(issueComments).where(eq(issueComments.id, response!.id)))[0]?.body).toBe("Saved answer");
+    // Each case carries its own table so `update().set()` is checked against that
+    // table alone; a shared union target would intersect every column set.
+    const commentId = response!.id, settlementId = settlement!.id, chatId = chat!.id;
+    const tamperCases: Array<{
+      label: string;
+      apply: () => Promise<unknown>;
+      restore: () => Promise<unknown>;
+    }> = [
+      { label: "comment.deletedAt",
+        apply: () => db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, commentId)),
+        restore: () => db.update(issueComments).set({ deletedAt: null }).where(eq(issueComments.id, commentId)) },
+      { label: "comment.createdByRunId",
+        apply: () => db.update(issueComments).set({ createdByRunId: failedRunId }).where(eq(issueComments.id, commentId)),
+        restore: () => db.update(issueComments).set({ createdByRunId: replyRunId }).where(eq(issueComments.id, commentId)) },
+      { label: "settlement.actorId",
+        apply: () => db.update(activityLog).set({ actorId: "someone-else" }).where(eq(activityLog.id, settlementId)),
+        restore: () => db.update(activityLog).set({ actorId: "conversation" }).where(eq(activityLog.id, settlementId)) },
+      { label: "settlement.createdAt",
+        apply: () => db.update(activityLog).set({ createdAt: new Date(now - 25_000) }).where(eq(activityLog.id, settlementId)),
+        restore: () => db.update(activityLog).set({ createdAt: new Date(now - 5_000) }).where(eq(activityLog.id, settlementId)) },
+      { label: "settlement.details.generation",
+        apply: () => db.update(activityLog).set({ details: { status: "in_review", conversationState: "waiting", conversationSessionGeneration: 1 } }).where(eq(activityLog.id, settlementId)),
+        restore: () => db.update(activityLog).set({ details: { status: "in_review", conversationState: "waiting", conversationSessionGeneration: 0 } }).where(eq(activityLog.id, settlementId)) },
+      { label: "replyRun.status",
+        apply: () => db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, replyRunId)),
+        restore: () => db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, replyRunId)) },
+      { label: "replyRun.responsibleUserId",
+        apply: () => db.update(heartbeatRuns).set({ responsibleUserId: "another-user" }).where(eq(heartbeatRuns.id, replyRunId)),
+        restore: () => db.update(heartbeatRuns).set({ responsibleUserId: "local-board" }).where(eq(heartbeatRuns.id, replyRunId)) },
+      { label: "replyRun.contextSnapshot.generation",
+        apply: () => db.update(heartbeatRuns).set({ contextSnapshot: { issueId: chatId, conversationSessionGeneration: 1 } }).where(eq(heartbeatRuns.id, replyRunId)),
+        restore: () => db.update(heartbeatRuns).set({ contextSnapshot: { issueId: chatId, conversationSessionGeneration: 0 } }).where(eq(heartbeatRuns.id, replyRunId)) },
+      { label: "chat.conversationState",
+        apply: () => db.update(issues).set({ conversationState: "active" }).where(eq(issues.id, chatId)),
+        restore: () => db.update(issues).set({ conversationState: "waiting" }).where(eq(issues.id, chatId)) },
+      { label: "chat.executionRunId",
+        apply: () => db.update(issues).set({ executionRunId: failedRunId }).where(eq(issues.id, chatId)),
+        restore: () => db.update(issues).set({ executionRunId: null }).where(eq(issues.id, chatId)) },
+      { label: "chat.checkoutRunId",
+        apply: () => db.update(issues).set({ checkoutRunId: failedRunId }).where(eq(issues.id, chatId)),
+        restore: () => db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, chatId)) },
+    ];
+    for (const { label, apply, restore } of tamperCases) {
+      await apply();
+      expect((await read())?.state, label).not.toBe("resolved");
+      await restore();
+    }
+    const [newInput] = await db.insert(issueComments).values({ companyId, issueId: chat!.id, authorUserId: "local-board",
+      origin: "comment", body: "A new request", createdAt: new Date(now) }).returning();
+    expect((await read())?.state).not.toBe("resolved");
+    await db.delete(issueComments).where(eq(issueComments.id, newInput!.id));
+    for (const status of ["queued", "claimed", "deferred_issue_execution"]) {
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", status,
+        payload: { issueId: chat!.id }, requestedAt: new Date(now) }).returning();
+      expect((await read())?.state, `wake ${status}`).not.toBe("resolved");
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+    }
+    for (const status of ["queued", "running", "scheduled_retry"]) {
+      const [live] = await db.insert(heartbeatRuns).values({ companyId, agentId, status,
+        contextSnapshot: { taskId: chat!.id }, createdAt: new Date(now - 60_000) }).returning();
+      expect((await read())?.state, `older live run ${status}`).not.toBe("resolved");
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, live!.id));
+    }
+    for (const status of ["active", "escalated"]) {
+      const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: chat!.id,
+        kind: "execution_reconciliation", status, ownerType: "user", ownerUserId: "local-board",
+        cause: "test_recovery_hold", fingerprint: randomUUID(), nextAction: "inspect" }).returning();
+      expect((await read())?.state, `recovery hold ${status}`).not.toBe("resolved");
+      await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
+    }
+    expect(await read()).toMatchObject({ state: "resolved", canRetry: false });
+    await db.delete(issueComments).where(eq(issueComments.id, response!.id));
+    expect((await read())?.state).not.toBe("resolved");
+    await db.delete(activityLog).where(eq(activityLog.id, settlement!.id));
+    expect((await read())?.state).not.toBe("resolved");
+  });
 
   it("shows a pending native same-run resume instead of a competing Retry", async () => {
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();

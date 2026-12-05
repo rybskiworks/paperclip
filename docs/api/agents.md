@@ -152,6 +152,30 @@ POST /api/agents/{agentId}/heartbeat/invoke
 
 Manually triggers a heartbeat for the agent.
 
+## Read an Operator Continuation
+
+```
+GET /api/heartbeat-runs/{runId}
+```
+
+The authenticated single-run response includes `operatorContinuation`. It is
+`null` for ordinary runs, historical decisions without explicit operator
+provenance, and unverified recovery chains. For a running continuation admitted
+from a Board reconciliation, it binds the current company, agent, issue, run,
+responsible user and identity context to the exact recovery action and checked
+predecessors. Each unknown predecessor must have an explicit `not_performed`
+decision with confirmed provider stop; affirmative bootstrap receipts can cover
+predecessors that never started provider work. Verification is bounded to 32
+predecessors. Missing, conflicting or cyclic lineage fails closed.
+
+Adapters receive the same typed field directly in their execution context. Each
+API read recomputes it from durable state; a field inside caller-supplied context
+is never authority. Decision evidence is represented by its SHA-256 commitment;
+the original text remains on the recovery action. This only establishes retry
+lineage: adapters must still check current task ownership, cancellation and
+operation authority. A task's own completion does not revoke lineage proof.
+`completed` and `mixed` decisions do not grant this fresh-attempt permission.
+
 ## Stop a Run
 
 ```

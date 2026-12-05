@@ -10,6 +10,7 @@ import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
 import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -322,6 +323,34 @@ describePostgres("assigned-work invariant sweep", () => {
       .toMatchObject({ outcome: "repaired", verdict: { reason: "unknown_block" } });
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("todo");
     expect(queue.calls).toHaveLength(1);
+  }, 60_000);
+
+  it.each([false, true])("preserves external reconciliation holds when the prior action is settled: %s", async settledAction => {
+    const f = await seedCompany();
+    const blockedAt = new Date(Date.now() - HOUR);
+    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt });
+    const run = await f.run(issueId, { status: "failed", errorCode: "external_controller_failed", livenessState: "failed",
+      resultJson: { executionRecovery: { kind: "reconciliation_required" } } });
+    if (settledAction) {
+      await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: issueId,
+        kind: "stranded_assigned_issue", status: "resolved", outcome: "blocked", ownerType: "board",
+        cause: "stranded_assigned_issue", fingerprint: `held-execution:${run.id}`,
+        evidence: { latestRunId: run.id }, nextAction: "Reconcile the previous execution.", resolvedAt: blockedAt });
+    }
+    const [before] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const queue = wakeQueue();
+    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      expect(await recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId }))
+        .toMatchObject({ outcome: "ok", verdict: { kind: "ok", clause: "waiting", reason: "board_confirmation" } });
+    }
+    const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(after).toMatchObject({ status: "blocked", statusVersion: before.statusVersion, updatedAt: before.updatedAt });
+    expect(queue.calls).toHaveLength(0);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, issueId))).toHaveLength(0);
+    expect(await taskInterruptionPresentation(db, after)).toMatchObject({ responsibility: "user", state: "waiting_for_user",
+      canRetry: false, userAction: null, retryWait: { reason: "external_execution_reconciliation" } });
   }, 60_000);
 
   it("two servers sweeping the same violation at once create one wake", async () => {

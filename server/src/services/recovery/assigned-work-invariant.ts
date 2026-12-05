@@ -153,6 +153,8 @@ export type AssignedWorkFacts = {
     /** Another server still holds this run's controller lease to settle it. */
     settlingUntil: Date | null;
     operatorStopped: boolean;
+    /** Current assignee's terminal attempt has unresolved external execution. */
+    executionReconciliationRequired?: boolean;
   } | null;
   pendingWakes: number;
   nativeRecoveryPending: boolean;
@@ -324,6 +326,7 @@ function settlingUntil(facts: AssignedWorkFacts, now: Date): Date | null {
 
 function waitingReason(facts: AssignedWorkFacts, now: Date): WaitingReason | null {
   const { issue, interruption } = facts;
+  if (facts.latestRun?.executionReconciliationRequired) return "board_confirmation";
   if (interruption?.responsibility === "user" && interruption.state === "waiting_for_user" && interruption.userAction) {
     const mapped = PERSON_ACTIONS[interruption.userAction];
     if (mapped) return mapped;

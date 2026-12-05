@@ -250,7 +250,9 @@ export async function markExecutionReconciliation(
   decision: ExecutionReconciliation,
   actorId: string,
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
-  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean },
+  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean;
+    /** Supplied only by the Board-authorized resolve-to-todo route, never request JSON. */
+    operator?: { userId: string } },
 ) {
   if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
     throw conflict("Controller containment records no automatic continuation.");
@@ -280,6 +282,17 @@ export async function markExecutionReconciliation(
     }
   }
   await db.transaction(async tx => {
+    const recordedAt = new Date().toISOString();
+    let operatorAuthorization: Record<string, unknown> | undefined;
+    if (options?.operator && !options.workspaceRepairOnly && !options.controllerContainmentOnly) {
+      const [run] = await tx.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId })
+        .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, decision.runId)));
+      if (!run || !options.operator.userId || options.operator.userId !== actorId)
+        throw conflict("The operator reconciliation source is unavailable.");
+      operatorAuthorization = { version: 1, kind: "board_execution_reconciliation", userId: options.operator.userId,
+        companyId: action.companyId, issueId: action.sourceIssueId, agentId: run.agentId,
+        responsibleUserId: run.responsibleUserId, runId: decision.runId };
+    }
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
@@ -303,7 +316,8 @@ export async function markExecutionReconciliation(
           executionReconciliation: {
             ...decision,
             actorId,
-            recordedAt: new Date().toISOString(),
+            recordedAt,
+            ...(operatorAuthorization ? { operatorAuthorization } : {}),
           },
           continuationDelivery: options?.workspaceRepairOnly || options?.controllerContainmentOnly ? "not_requested" : deliveryOwner ? "delegated" : "pending",
           ...(deliveryOwner ? { continuationDeliveryOwner: deliveryOwner } : {}),

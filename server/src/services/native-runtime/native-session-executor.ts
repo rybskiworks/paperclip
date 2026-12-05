@@ -89,7 +89,8 @@ import {
   sandboxDiskFullFailure,
 } from "./remote-runner-disk-reserve.js";
 import {
-  NATIVE_CONTINUITY_STATE_ENTRIES, NATIVE_SESSION_ROOT_HELD_ENTRIES, describeUnexpectedNativeSessionRootEntries,
+  NATIVE_CONTINUITY_STATE_ENTRIES, NATIVE_CONTINUITY_ARCHIVE_EXCLUDED_ENTRIES,
+  NATIVE_SESSION_ROOT_HELD_ENTRIES, describeUnexpectedNativeSessionRootEntries,
   isKnownNativeSessionRootEntry,
 } from "./native-session-root-entries.js";
 import { createRunPreparationTiming } from "../execution-preparation-timing.js";
@@ -6098,8 +6099,9 @@ async function recoverPluginRunnerCheckpoint(input: {
   }
 }
 
-function moveNativeContinuityState(root: string, archiveRoot: string): void {
+function moveNativeContinuityState(root: string, archiveRoot: string, skip: readonly string[] = []): void {
   for (const name of NATIVE_CONTINUITY_STATE_ENTRIES) {
+    if (skip.includes(name)) continue;
     const source = resolve(root, name);
     if (existsSync(source)) renameSync(source, resolve(archiveRoot, name));
   }
@@ -18639,7 +18641,10 @@ async function createRunnerdBackendWithinSessionClaim(
       }
     }
     noteNativeRunnerEvidence(archivedAt);
-    moveNativeContinuityState(root, archiveRoot);
+    // A continuity break records the replaced session, but the authority epoch
+    // is cross-run evidence that a Runner launched and must stay in the live
+    // root so the refusal path can preserve it.
+    moveNativeContinuityState(root, archiveRoot, NATIVE_CONTINUITY_ARCHIVE_EXCLUDED_ENTRIES);
     remotePrepared = false;
     retainProviderPack = false;
     legacyProviderContinuity = false;

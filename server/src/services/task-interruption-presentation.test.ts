@@ -7,6 +7,27 @@ const run = { id: "run", agentId: "agent", status: "failed", scheduledRetryAt: n
   resultJson: { projectAccessDenied: { projectId: "22222222-2222-4222-8222-222222222222" } } };
 const agent = { status: "idle", pauseReason: null };
 
+describe("external execution reconciliation presentation", () => {
+  const external = { ...run, errorCode: "external_controller_failed", resultJson: {
+    executionRecovery: { kind: "reconciliation_required" },
+  } };
+  it.each(["failed", "timed_out", "interrupted", "cancelled"])("keeps %s external attempts held without offering stop confirmation or Retry", status => {
+    expect(projectTaskInterruption(issue, { run: { ...external, status }, agent, paused: false, approval: false,
+      freshContinuation: { state: "continuing" } })).toMatchObject({ responsibility: "user", state: "waiting_for_user",
+      canRetry: false, userAction: null, nextRetryAt: null, retryWait: { reason: "external_execution_reconciliation" } });
+  });
+  it.each(["running", "queued", "succeeded"])("does not turn a %s run into a reconciliation hold", status => {
+    expect(projectTaskInterruption(issue, { run: { ...external, status }, agent, paused: false, approval: false })?.retryWait?.reason)
+      .not.toBe("external_execution_reconciliation");
+  });
+  it("leaves closed tasks and a new assignee outside the old hold", () => {
+    for (const changed of [{ status: "done" }, { status: "cancelled" }, { assigneeAgentId: "other" }]) {
+      expect(projectTaskInterruption({ ...issue, ...changed }, { run: external, agent, paused: false, approval: false })?.retryWait?.reason)
+        .not.toBe("external_execution_reconciliation");
+    }
+  });
+});
+
 describe("saved governed wait shutdown", () => {
   const now = Date.parse("2026-11-09T12:00:00Z");
   const pending = { ...run, runtimeMode: "native", errorCode: "native_governed_wait_settlement_pending", resultJson: null };
@@ -618,5 +639,27 @@ describe("hand-off of a run that failed before any provider work", () => {
       .toMatchObject({ state: "failed", canRetry: true });
     expect(projectTaskInterruption(inProgress, { run: { ...failed, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
+  });
+});
+
+
+describe("settled chat failure presentation", () => {
+  const answered = { ...issue, status: "in_review" };
+  const failed = { ...run, errorCode: "reconciliation_required", resultJson: null };
+  const input = { run: failed, agent, paused: false, approval: false, settledConversationReply: true };
+  it("clears only a witnessed generic historical failure", () => {
+    expect(projectTaskInterruption(answered, input)).toMatchObject({ state: "resolved", canRetry: false });
+    expect(projectTaskInterruption(answered, { ...input, settledConversationReply: false }))
+      .toMatchObject({ state: "failed", canRetry: true });
+  });
+  it("keeps current person and execution gates visible", () => {
+    for (const change of [
+      { approval: true }, { paused: true }, { ownerStopRequired: true },
+      { cleanupSettling: true }, { freshContinuation: { state: "continuing" as const } },
+      { run: { ...failed, status: "running" } },
+      { run: { ...failed, status: "scheduled_retry", scheduledRetryAt: new Date(Date.now() + 30_000) } },
+      { wait: { id: "new-input", requestedAt: new Date() } },
+      { retryWait: { id: "retry", requestedAt: new Date(), sourceRunId: failed.id, preparationStatus: "failed" } },
+    ]) expect(projectTaskInterruption(answered, { ...input, ...change })?.state).not.toBe("resolved");
   });
 });

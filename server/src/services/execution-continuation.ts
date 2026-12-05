@@ -8,9 +8,10 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
+  runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { isUuidLike, type ExecutionContinuationEnvelope, type OperatorExecutionContinuation } from "@paperclipai/shared";
 import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
@@ -22,6 +23,140 @@ import { readTaskRetryIntent } from "./task-retry.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
 const maxRequeueChain = 32;
+
+// Read only authority and lineage fields, not the potentially large saved prompt or provider result.
+const operatorRunColumns = {
+  id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+  status: heartbeatRuns.status, scopeKind: heartbeatRuns.scopeKind, issueId: heartbeatRuns.issueId,
+  nativeIssueId: heartbeatRuns.nativeIssueId, responsibleUserId: heartbeatRuns.responsibleUserId,
+  activeIdentityContextId: heartbeatRuns.activeIdentityContextId, wakeupRequestId: heartbeatRuns.wakeupRequestId,
+  invocationSource: heartbeatRuns.invocationSource, triggerDetail: heartbeatRuns.triggerDetail,
+  retryOfRunId: heartbeatRuns.retryOfRunId, finishedAt: heartbeatRuns.finishedAt,
+  context: sql<Record<string, unknown>>`jsonb_build_object(
+    'issueId', ${heartbeatRuns.contextSnapshot}->'issueId', 'taskId', ${heartbeatRuns.contextSnapshot}->'taskId',
+    'source', ${heartbeatRuns.contextSnapshot}->'source', 'wakeReason', ${heartbeatRuns.contextSnapshot}->'wakeReason',
+    'recoveryActionId', ${heartbeatRuns.contextSnapshot}->'recoveryActionId',
+    'previousRunId', ${heartbeatRuns.contextSnapshot}->'previousRunId',
+    'retryOfRunId', ${heartbeatRuns.contextSnapshot}->'retryOfRunId',
+    'retryReason', ${heartbeatRuns.contextSnapshot}->'retryReason',
+    'dispositionRepairSourceRunId', ${heartbeatRuns.contextSnapshot}->'dispositionRepairSourceRunId',
+    'dispositionRepairAttempt', ${heartbeatRuns.contextSnapshot}->'dispositionRepairAttempt',
+    'forceFreshSession', ${heartbeatRuns.contextSnapshot}->'forceFreshSession')`,
+  recovery: sql<Record<string, unknown> | null>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+  cancelled: sql<boolean>`coalesce(${heartbeatRuns.resultJson}->'executionCancellation'->>'state' = 'requested', false)`,
+  superseded: sql<boolean>`coalesce(jsonb_typeof(${heartbeatRuns.resultJson}->'freshContinuationSupersededAt') = 'string', false)`,
+};
+
+/** Normalize explicit operator authority once for adapters and their authenticated own-run reads.
+ * This is retry-lineage permission only: current task/tool/disclosure authority remains mandatory.
+ * Chat uses this host field without acquiring the ordinary task prompt/history envelope. */
+export async function buildOperatorExecutionContinuation(
+  db: Db, input: { companyId: string; agentId: string; runId: string },
+): Promise<OperatorExecutionContinuation | null> {
+  const [candidate] = await db.select(operatorRunColumns).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.id, input.runId)));
+  if (!candidate || candidate.status !== "running" || candidate.context.source !== "execution.reconciled") return null;
+  const issueId = candidate.issueId;
+  if (!issueId || candidate.scopeKind !== "issue") return null;
+  return db.transaction(async tx => {
+    // Match task/identity mutation lock ordering. No saved authorization snapshot is written.
+    const [issue] = await tx.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId,
+      responsibleUserId: issues.responsibleUserId, executionRunId: issues.executionRunId,
+      checkoutRunId: issues.checkoutRunId }).from(issues).where(and(
+      eq(issues.companyId, input.companyId), eq(issues.id, issueId))).for("no key update");
+    const [run] = await tx.select(operatorRunColumns).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.id, input.runId)))
+      .for("no key update");
+    if (!issue || !run || run.status !== "running" || run.cancelled || run.superseded ||
+        !run.responsibleUserId || !run.activeIdentityContextId || run.scopeKind !== "issue" ||
+        issue.assigneeAgentId !== input.agentId || issue.responsibleUserId !== run.responsibleUserId ||
+        [issue.executionRunId, issue.checkoutRunId].some(id => id !== null && id !== run.id)) return null;
+    const sameScope = (row: typeof run) => row.companyId === run.companyId && row.agentId === run.agentId &&
+      row.scopeKind === "issue" && row.issueId === issue.id && row.responsibleUserId === run.responsibleUserId &&
+      [row.nativeIssueId, row.context.issueId, row.context.taskId].every(id => id === null || id === undefined || id === issue.id);
+    if (!sameScope(run)) return null;
+    const [identity] = await tx.select({ id: runIdentityContexts.id }).from(runIdentityContexts).where(and(
+      eq(runIdentityContexts.id, run.activeIdentityContextId), eq(runIdentityContexts.companyId, run.companyId),
+      eq(runIdentityContexts.runId, run.id), eq(runIdentityContexts.responsibleUserId, run.responsibleUserId),
+      eq(runIdentityContexts.status, "accepted")));
+    if (!identity) return null;
+    const actionId = string(run.context.recoveryActionId), sourceRunId = string(run.context.retryOfRunId);
+    if (!actionId || !isUuidLike(actionId) || !sourceRunId || !isUuidLike(sourceRunId) ||
+        run.invocationSource !== "automation" || run.triggerDetail !== "system" ||
+        run.context.source !== "execution.reconciled" || run.context.wakeReason !== "issue_recovery_action_restored" ||
+        run.context.forceFreshSession !== true || run.context.previousRunId !== sourceRunId ||
+        (run.retryOfRunId !== null && run.retryOfRunId !== sourceRunId) ||
+        run.context.dispositionRepairSourceRunId != null || Number(run.context.dispositionRepairAttempt ?? 0) !== 0 ||
+        !run.wakeupRequestId) return null;
+    const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.runId, run.id),
+      eq(agentWakeupRequests.status, "claimed"), eq(agentWakeupRequests.source, "automation"),
+      eq(agentWakeupRequests.triggerDetail, "system"), eq(agentWakeupRequests.reason, "issue_recovery_action_restored"),
+      eq(agentWakeupRequests.requestedByActorType, "system"), eq(agentWakeupRequests.requestedByActorId, "execution-recovery"),
+      eq(agentWakeupRequests.idempotencyKey, `execution-reconciliation:${actionId}`),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+      sql`${agentWakeupRequests.payload}->>'recoveryActionId' = ${actionId}`));
+    if (!wake) return null;
+
+    const decisions: OperatorExecutionContinuation["decisions"] = [];
+    const verifiedRunIds: string[] = [];
+    const sources: Array<typeof run> = [];
+    const seen = new Set([run.id]);
+    let next: string | null = sourceRunId;
+    while (next && verifiedRunIds.length < maxRequeueChain) {
+      if (!isUuidLike(next) || seen.has(next)) return null;
+      seen.add(next);
+      const [source] = await tx.select(operatorRunColumns).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, next)));
+      if (!source || !sameScope(source) || !["failed", "timed_out", "interrupted", "cancelled"].includes(source.status) ||
+          !source.finishedAt) return null;
+      verifiedRunIds.push(source.id);
+      sources.push(source);
+      const refs = [source.retryOfRunId, source.context.retryOfRunId, source.context.dispositionRepairSourceRunId]
+        .filter(value => value !== null && value !== undefined);
+      if (refs.some(value => typeof value !== "string" || !isUuidLike(value)) || new Set(refs).size > 1) return null;
+      next = (refs[0] as string | undefined) ?? null;
+      if (next && source.context.previousRunId != null && source.context.previousRunId !== next) return null;
+      if (!next && [source.context.retryReason, source.context.recoveryActionId,
+          source.context.dispositionRepairSourceRunId].some(value => value != null) ||
+          !next && Number(source.context.dispositionRepairAttempt ?? 0) !== 0) return null;
+    }
+    if (next) return null;
+    for (const source of sources) {
+      const provenanceSource = object(source.recovery).sourceRunId;
+      if (provenanceSource != null && (typeof provenanceSource !== "string" ||
+          !verifiedRunIds.slice(verifiedRunIds.indexOf(source.id)).includes(provenanceSource))) return null;
+      const bootstrap = object(source.recovery).kind === "bootstrap" && object(source.recovery).providerWorkStarted === false;
+      // Even a safe immediate guard must bind to the exact admitted operator action.
+      if (bootstrap && source.id !== sourceRunId) continue;
+      const [action] = await tx.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+        source.id === sourceRunId ? eq(issueRecoveryActions.id, actionId) : undefined,
+        sql`${issueRecoveryActions.evidence}->'executionReconciliation'->>'runId' = ${source.id}`,
+        eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.status, "resolved")))
+        .orderBy(desc(issueRecoveryActions.resolvedAt), desc(issueRecoveryActions.id)).limit(1);
+      if (!action || !["restored", "handed_back"].includes(String(action.outcome)) ||
+          action.returnOwnerAgentId !== run.agentId || !action.resolvedAt) return null;
+      const decision = object(action.evidence.executionReconciliation), authority = object(decision.operatorAuthorization);
+      const operatorUserId = string(authority.userId), recordedAt = string(decision.recordedAt), evidence = string(decision.outcomeEvidence);
+      if (authority.version !== 1 || authority.kind !== "board_execution_reconciliation" || !operatorUserId ||
+          decision.actorId !== operatorUserId || authority.companyId !== run.companyId || authority.issueId !== issue.id ||
+          authority.agentId !== run.agentId || authority.responsibleUserId !== run.responsibleUserId ||
+          authority.runId !== source.id || decision.runId !== source.id || decision.providerStopped !== true ||
+          decision.actionOutcome !== "not_performed" || !evidence || evidence.length > 20_000 ||
+          !recordedAt || !Number.isFinite(Date.parse(recordedAt)) || !source.finishedAt || Date.parse(recordedAt) < source.finishedAt.getTime() ||
+          decision.controllerStopped !== undefined || decision.providerStopProof !== undefined) return null;
+      if (source.id === sourceRunId && (!['pending', 'delivered'].includes(String(action.evidence.continuationDelivery)) ||
+          action.evidence.continuationRunId != null && action.evidence.continuationRunId !== run.id)) return null;
+      decisions.push({ runId: source.id, recoveryActionId: action.id, operatorUserId, recordedAt,
+        providerStopped: true, actionOutcome: "not_performed", outcomeEvidenceSha256: createHash("sha256").update(evidence).digest("hex") });
+    }
+    return { version: 1, kind: "operator_reconciled_not_performed", companyId: run.companyId,
+      agentId: run.agentId, issueId: issue.id, runId: run.id, responsibleUserId: run.responsibleUserId,
+      identityContextId: identity.id, recoveryActionId: actionId, sourceRunId, verifiedRunIds, decisions };
+  });
+}
 
 const savedRecordOperations = new Set([
   "PUT /api/issues/{id}/documents/{key}",

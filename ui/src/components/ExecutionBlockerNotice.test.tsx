@@ -46,6 +46,18 @@ describe("ordinary task interruption", () => {
     expect(retry).toHaveBeenCalledOnce();
   });
 
+  it("explains external reconciliation without offering a stop confirmation or Retry", async () => {
+    const message = "The previous execution needs reconciliation. A board operator must verify what it completed.";
+    await render({ ...failed, responsibility: "user", state: "waiting_for_user", canRetry: false,
+      retryWait: { reason: "external_execution_reconciliation", message } });
+    expect(container.querySelector('[data-testid="task-execution-reconciliation"]')?.textContent).toBe(message);
+    expect(container.querySelector("button, input, textarea, form")).toBeNull();
+    expect(retry).not.toHaveBeenCalled();
+    await render({ ...failed, responsibility: "user", state: "waiting_for_user", canRetry: false,
+      retryWait: { reason: "another_wait", message } });
+    expect(container.querySelector('[data-testid="task-execution-reconciliation"]')).toBeNull();
+  });
+
   it("keeps the failure visible and names the gate while a saved Retry waits on the budget", async () => {
     await render({ ...failed, responsibility: "user", state: "waiting_for_user", userAction: "budget", canRetry: false });
     const notice = container.querySelector('[data-testid="task-execution-waiting"]');

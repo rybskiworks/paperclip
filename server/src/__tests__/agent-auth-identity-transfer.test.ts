@@ -41,13 +41,14 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", ...payloads });
     const identity = await initializeRunIdentity(db, { companyId, runId, issueId, messageIds: [], responsibleUserId: "owner", cause: "instruction" });
     const app = express();
+    const calls = { writes: 0 };
     app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async () => null }));
     app.get("/actor", (req, res) => res.json(req.actor));
-    app.patch("/actor", (req, res) => res.json(req.actor));
+    app.patch("/actor", (req, res) => { calls.writes += 1; res.json(req.actor); });
     app.use(errorHandler);
     const token = createLocalAgentJwt(agentId, companyId, "codex_local", runId, "stale-user");
     expect(token).not.toBeNull();
-    return { companyId, agentId, issueId, runId, app, token: token!, identity, payloads };
+    return { companyId, agentId, issueId, runId, app, token: token!, identity, payloads, calls };
   }
 
   it("bounds actual middleware responses and preserves the complete stored run", async () => {
@@ -89,6 +90,39 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(revoked.body.code).toBe("agent_run_cancelled");
     const [stored] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
     expect(stored).toMatchObject(fixture.payloads);
+  });
+
+  it("rejects an operation pinned before steering without changing ordinary run-token behavior", async () => {
+    const f = await seed();
+    const token = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", f.runId, "owner",
+      undefined, undefined, f.identity.id)!;
+    const matching = await request(f.app).patch("/actor").set("Authorization", `Bearer ${token}`);
+    expect(matching.status).toBe(200); expect(f.calls.writes).toBe(1);
+    const messageId = randomUUID();
+    await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId,
+      authorUserId: "next-user", body: "Next instruction" });
+    const pending = await reserveSteeredIdentity(db, { ...f, messageId });
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, agentId: f.agentId, runId: f.runId,
+      seq: 1, eventType: "item.completed", sourceEventId: randomUUID(), payload: { prpEvent: {
+        turnId: "pinned-turn", itemId: `pinned-turn:steer:${messageId}`, payload: { kind: "steering_acknowledgement" },
+      } } });
+    const stale = await request(f.app).patch("/actor").set("Authorization", `Bearer ${token}`);
+    expect(stale.status).toBe(403); expect(stale.body.code).toBe("agent_jwt_identity_changed");
+    expect(f.calls.writes).toBe(1);
+    const ordinary = await request(f.app).patch("/actor").set("Authorization", `Bearer ${f.token}`);
+    expect(ordinary.status).toBe(200); expect(ordinary.body.identityContextId).toBe(pending!.id);
+    expect(f.calls.writes).toBe(2);
+  });
+
+  it.each(["foreign", "missing", "finished"] as const)("denies a pinned request with %s current identity", async fault => {
+    const f = await seed();
+    const token = createLocalAgentJwt(f.agentId, f.companyId, "codex_local", f.runId, "owner", undefined, undefined,
+      fault === "foreign" ? randomUUID() : f.identity.id)!;
+    if (fault === "missing") await db.update(heartbeatRuns).set({ activeIdentityContextId: null }).where(eq(heartbeatRuns.id, f.runId));
+    if (fault === "finished") await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
+    const response = await request(f.app).patch("/actor").set("Authorization", `Bearer ${token}`);
+    expect(response.status).toBe(403); expect(response.body.code).toBe("agent_jwt_identity_changed");
+    expect(f.calls.writes).toBe(0);
   });
 
   it.each(["company", "agent", "missing", "finished"] as const)("rejects %s run identity for the compact scope", async (fault) => {

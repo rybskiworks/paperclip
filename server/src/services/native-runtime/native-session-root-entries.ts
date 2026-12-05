@@ -51,6 +51,17 @@ export const NATIVE_SESSION_ROOT_HELD_ENTRIES: readonly string[] = [
 
 /** Holds archived continuity state; never an owner claim by itself. */
 export const NATIVE_CONTINUITY_ARCHIVE_ENTRY = "continuity-breaks";
+/**
+ * Entries that stay in the live root when a continuity break is archived.
+ * `authority-epochs` holds the immutable record that a Runner really launched
+ * for an earlier run of this session (rotateAuthorityEpoch). Copying it into
+ * `continuity-breaks/<token>/` would hide that record from the refusal path,
+ * which must preserve it, so archiving leaves it where it is; retirement of a
+ * finished owner still moves the whole set.
+ */
+export const NATIVE_CONTINUITY_ARCHIVE_EXCLUDED_ENTRIES: readonly string[] = [
+  "authority-epochs",
+];
 
 export function isKnownNativeSessionRootEntry(name: string): boolean {
   return name === NATIVE_CONTINUITY_ARCHIVE_ENTRY ||
